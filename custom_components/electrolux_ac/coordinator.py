@@ -16,6 +16,7 @@ from .api import (
     ElectroluxApiError,
     ElectroluxAuthError,
     ElectroluxCommandError,
+    ElectroluxStreamClosed,
 )
 from .const import (
     CONNECTION_CONNECTED,  # noqa: F401  (kept for helper parity/back-compat)
@@ -26,6 +27,7 @@ from .const import (
     SSE_HEALTHY_SECONDS,
     SSE_RECONNECT_MAX_SECONDS,
     SSE_RECONNECT_SECONDS,
+    SSE_WARNING_INTERVAL,
     STATE_OFF,
     STATE_RUNNING,
 )
@@ -117,16 +119,39 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
         self._info: dict[str, dict] = {}
         self._appliance_by_id: dict[str, dict] = {}
         self._discovered = False
+        # Diagnostics for the livestream (also logged on state changes).
+        self.sse_connected = False
+        self.sse_last_error: str | None = None
 
     async def _async_update_data(self) -> dict[str, ApplianceData]:
         try:
             if not self._discovered:
                 await self._async_discover()
             result: dict[str, ApplianceData] = {}
+            errors: list[ElectroluxApiError] = []
             for aid in self._appliance_ids:
                 appliance = self._appliance_by_id[aid]
-                state = await self.client.async_get_state(aid)
+                try:
+                    state = await self.client.async_get_state(aid)
+                except ElectroluxAuthError:
+                    raise
+                except ElectroluxApiError as err:
+                    # One flaky /state (the API's sporadic 500/504) must not
+                    # make every appliance unavailable: keep the last-known
+                    # snapshot for this one and try again next poll.
+                    previous = (self.data or {}).get(aid)
+                    if previous is None:
+                        raise
+                    _LOGGER.warning(
+                        "GET /state failed for %s (%s); keeping last-known state",
+                        aid, err,
+                    )
+                    errors.append(err)
+                    result[aid] = previous
+                    continue
                 result[aid] = parse_appliance(appliance, self._info[aid], state)
+            if errors and len(errors) == len(self._appliance_ids):
+                raise errors[0]
             return result
         except ElectroluxAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
@@ -194,42 +219,83 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
         every ``SSE_RECONNECT_SECONDS`` forever: at 10 s that is ~17k calls/day,
         over the 5000/day free-tier quota, which would then also 429 the poll.
         So the backoff doubles each consecutive failure up to
-        ``SSE_RECONNECT_MAX_SECONDS`` and only resets once the stream has stayed
-        connected for ``SSE_HEALTHY_SECONDS``.
+        ``SSE_RECONNECT_MAX_SECONDS`` and only resets once the stream has
+        delivered data or stayed connected for ``SSE_HEALTHY_SECONDS``.
+
+        Dead credentials stop the loop for good and open a reauth flow — the
+        entry is reloaded after reauth, which starts a fresh loop.
         """
         backoff = SSE_RECONNECT_SECONDS
         loop = asyncio.get_running_loop()
         consecutive_failures = 0
+        last_warning = 0.0
         while True:
             started = loop.time()
+            received = False
+            error: str
             try:
                 async for event in self.client.async_iter_events():
+                    if not received:
+                        received = True
+                        self._set_sse_state(True, None)
+                        # Events only carry deltas: resync the full state once
+                        # per (re)connection so nothing missed while we were
+                        # disconnected lingers until the next 5-min poll.
+                        self.hass.async_create_task(self.async_request_refresh())
                     self._handle_event(event)
+                error = "stream ended"
             except asyncio.CancelledError:
                 raise
+            except ElectroluxAuthError as err:
+                self._set_sse_state(False, str(err))
+                _LOGGER.error(
+                    "Electrolux livestream stopped: credentials rejected (%s). "
+                    "Re-authenticate the integration to resume.", err,
+                )
+                if self.config_entry is not None:
+                    self.config_entry.async_start_reauth(self.hass)
+                return
+            except ElectroluxStreamClosed as err:
+                error = str(err)
             except Exception as err:  # noqa: BLE001 — reconnect on anything
-                _LOGGER.debug("SSE stream error, reconnecting: %s", err)
+                error = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
 
-            # If the stream stayed up long enough, treat it as healthy and reset.
-            if loop.time() - started >= SSE_HEALTHY_SECONDS:
+            healthy = received or loop.time() - started >= SSE_HEALTHY_SECONDS
+            self._set_sse_state(False, error)
+            if healthy:
                 backoff = SSE_RECONNECT_SECONDS
                 consecutive_failures = 0
+                _LOGGER.debug("Electrolux livestream closed (%s); reconnecting", error)
             else:
                 consecutive_failures += 1
-                if consecutive_failures >= 3:
+                # Log the first failure, then at most once per
+                # SSE_WARNING_INTERVAL, with the actual cause — not thousands
+                # of identical lines.
+                now = loop.time()
+                if (
+                    consecutive_failures == 1
+                    or now - last_warning >= SSE_WARNING_INTERVAL
+                ):
+                    last_warning = now
                     _LOGGER.warning(
-                        "Electrolux SSE stream keeps dropping immediately "
-                        "(%d times); backing off %ds. Check API quota / the "
-                        "1-concurrent-channel limit.",
-                        consecutive_failures,
-                        backoff,
+                        "Electrolux livestream dropped right after connecting "
+                        "(%s); attempt %d, retrying in %ds",
+                        error, consecutive_failures, backoff,
                     )
 
             try:
                 await asyncio.sleep(backoff)
             except asyncio.CancelledError:
                 raise
-            backoff = min(backoff * 2, SSE_RECONNECT_MAX_SECONDS)
+            if not healthy:
+                backoff = min(backoff * 2, SSE_RECONNECT_MAX_SECONDS)
+
+    @callback
+    def _set_sse_state(self, connected: bool, error: str | None) -> None:
+        if connected and not self.sse_connected:
+            _LOGGER.info("Electrolux livestream connected")
+        self.sse_connected = connected
+        self.sse_last_error = error
 
     @callback
     def _handle_event(self, event: dict) -> None:
@@ -255,6 +321,9 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
                 f"Command rejected: {err.detail or err}"
             ) from err
         except ElectroluxApiError as err:
+            # A 5xx on /command can still reach the appliance — resync soon so
+            # the UI shows what the AC actually did, then report the failure.
+            self.hass.async_create_task(self.async_request_refresh())
             raise HomeAssistantError(str(err)) from err
 
         if self.data is None or appliance_id not in self.data:

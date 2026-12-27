@@ -38,6 +38,11 @@ from .models import ElectroluxConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
+# HA 2026.11 deprecated ``temperature_unit`` / ``current_temperature`` /
+# ``target_temperature`` in favour of their ``native_*`` versions (removal in
+# 2027.11). Implement the native API and alias it on older cores.
+_HAS_NATIVE_UNIT = hasattr(ClimateEntity, "native_temperature_unit")
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -118,12 +123,13 @@ class ElectroluxClimate(ElectroluxEntity, ClimateEntity):
         return self.appliance.reported.get(PROP_TEMP_REPRESENTATION) == UNIT_FAHRENHEIT
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         return (
             UnitOfTemperature.FAHRENHEIT
             if self._fahrenheit
             else UnitOfTemperature.CELSIUS
         )
+
 
     @property
     def _temp_cap(self) -> dict:
@@ -143,14 +149,29 @@ class ElectroluxClimate(ElectroluxEntity, ClimateEntity):
         return self._temp_cap.get("step")
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         key = PROP_AMBIENT_TEMP_F if self._fahrenheit else PROP_AMBIENT_TEMP_C
         return self.appliance.reported.get(key)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         key = PROP_TARGET_TEMP_F if self._fahrenheit else PROP_TARGET_TEMP_C
         return self.appliance.reported.get(key)
+
+    if not _HAS_NATIVE_UNIT:
+        # HA < 2026.11 has no native_* temperature API; overriding the plain
+        # properties there is still the supported way.
+        @property
+        def temperature_unit(self) -> str:
+            return self.native_temperature_unit
+
+        @property
+        def current_temperature(self) -> float | None:
+            return self.native_current_temperature
+
+        @property
+        def target_temperature(self) -> float | None:
+            return self.native_target_temperature
 
     @property
     def hvac_mode(self) -> HVACMode:

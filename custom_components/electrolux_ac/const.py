@@ -32,6 +32,8 @@ SSE_RECONNECT_SECONDS = 10
 SSE_RECONNECT_MAX_SECONDS = 300
 # Consider the stream "healthy" (reset backoff) after this many seconds connected.
 SSE_HEALTHY_SECONDS = 60
+# While the stream keeps failing, repeat the warning at most this often.
+SSE_WARNING_INTERVAL = 3600
 
 # Capability / reported-state property names (from openapi.json)
 PROP_MODE = "mode"
