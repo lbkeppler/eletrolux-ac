@@ -101,7 +101,7 @@ async def test_refresh_failure_raises_auth_error(aioclient_mock, session):
     aioclient_mock.post(f"{BASE}/api/v1/token/refresh", status=401)
     client = ElectroluxApiClient(session, "key", "acc", "ref")
     with pytest.raises(ElectroluxAuthError):
-        await client._async_refresh()
+        await client._async_refresh(force=True)
 
 
 async def test_send_command_406_raises_command_error(aioclient_mock, session):
@@ -335,12 +335,12 @@ async def test_get_info_retry_does_not_retry_auth_error(monkeypatch):
 
 
 async def test_get_info_retry_does_not_retry_non_timeout_api_error(monkeypatch):
-    """A non-timeout ElectroluxApiError (e.g. 500) must propagate immediately."""
+    """A real 4xx ElectroluxApiError (e.g. 400) must propagate immediately."""
     calls = {"n": 0}
 
     async def server_error(appliance_id):
         calls["n"] += 1
-        raise ElectroluxApiError("API error 500 for /info", status=500)
+        raise ElectroluxApiError("API error 400 for /info", status=400)
 
     client = _client_no_session()
     monkeypatch.setattr(client, "async_get_info", server_error)
@@ -348,3 +348,207 @@ async def test_get_info_retry_does_not_retry_non_timeout_api_error(monkeypatch):
     with pytest.raises(ElectroluxApiError):
         await client.async_get_info_with_retry("app1")
     assert calls["n"] == 1
+
+
+# --- v0.1.2: resilience against the API's sporadic 5xx + SSE fixes ----------
+
+import time  # noqa: E402
+
+import jwt as pyjwt  # noqa: E402
+
+from custom_components.electrolux_ac.api import ElectroluxStreamClosed  # noqa: E402
+
+
+def _jwt(exp_in: float) -> str:
+    return pyjwt.encode({"sub": "u1", "exp": int(time.time() + exp_in)}, "s" * 32, algorithm="HS256")
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay, *a, **k):
+        sleeps.append(delay)
+
+    monkeypatch.setattr("custom_components.electrolux_ac.api.asyncio.sleep", fake_sleep)
+    return sleeps
+
+
+def _seq(*statuses, json_ok=None):
+    """side_effect returning the given statuses in order (last one repeats)."""
+    from pytest_homeassistant_custom_component.test_util.aiohttp import (
+        AiohttpClientMockResponse,
+    )
+
+    calls = {"n": 0}
+
+    async def seq(method, url, data):
+        status = statuses[min(calls["n"], len(statuses) - 1)]
+        calls["n"] += 1
+        if status in (200, 202):
+            return AiohttpClientMockResponse(method, url, status=status, json=json_ok)
+        return AiohttpClientMockResponse(method, url, status=status, text="boom")
+
+    return seq, calls
+
+
+async def test_state_500_is_retried_then_succeeds(aioclient_mock, session, no_sleep):
+    aid = "app1"
+    seq, calls = _seq(500, 200, json_ok={"properties": {"reported": {}}})
+    aioclient_mock.get(f"{BASE}/api/v1/appliances/{aid}/state", side_effect=seq)
+    client = ElectroluxApiClient(session, "key", "acc", "ref")
+    assert await client.async_get_state(aid) == {"properties": {"reported": {}}}
+    assert calls["n"] == 2
+    assert no_sleep == [1]
+
+
+async def test_command_504_is_retried(aioclient_mock, session, no_sleep):
+    aid = "app1"
+    seq, calls = _seq(504, 202, json_ok={"message": "ok"})
+    aioclient_mock.put(f"{BASE}/api/v1/appliances/{aid}/command", side_effect=seq)
+    client = ElectroluxApiClient(session, "key", "acc", "ref")
+    await client.async_send_command(aid, {"targetTemperatureC": 22})
+    assert calls["n"] == 2
+    assert no_sleep == [1]
+
+
+async def test_command_gives_up_after_two_attempts(aioclient_mock, session, no_sleep):
+    aid = "app1"
+    seq, calls = _seq(504)
+    aioclient_mock.put(f"{BASE}/api/v1/appliances/{aid}/command", side_effect=seq)
+    client = ElectroluxApiClient(session, "key", "acc", "ref")
+    with pytest.raises(ElectroluxApiError):
+        await client.async_send_command(aid, {"targetTemperatureC": 22})
+    assert calls["n"] == 2
+
+
+async def test_persistent_500_raises_with_body_hint(aioclient_mock, session, no_sleep):
+    aid = "app1"
+    seq, calls = _seq(500)
+    aioclient_mock.get(f"{BASE}/api/v1/appliances/{aid}/state", side_effect=seq)
+    client = ElectroluxApiClient(session, "key", "acc", "ref")
+    with pytest.raises(ElectroluxApiError) as exc:
+        await client.async_get_state(aid)
+    assert calls["n"] == 3
+    assert exc.value.status == 500
+    assert "boom" in str(exc.value)  # the API's answer is visible in the log
+
+
+async def test_400_is_not_retried(aioclient_mock, session, no_sleep):
+    aid = "app1"
+    seq, calls = _seq(400)
+    aioclient_mock.get(f"{BASE}/api/v1/appliances/{aid}/state", side_effect=seq)
+    client = ElectroluxApiClient(session, "key", "acc", "ref")
+    with pytest.raises(ElectroluxApiError):
+        await client.async_get_state(aid)
+    assert calls["n"] == 1
+
+
+async def test_refresh_5xx_is_transient_not_auth(aioclient_mock, session):
+    aioclient_mock.post(f"{BASE}/api/v1/token/refresh", status=500, text="oops")
+    client = ElectroluxApiClient(session, "key", "acc", "ref")
+    with pytest.raises(ElectroluxApiError) as exc:
+        await client._async_refresh(force=True)
+    assert not isinstance(exc.value, ElectroluxAuthError)
+    assert client.tokens == Tokens("acc", "ref")  # untouched, retry later
+
+
+async def test_refresh_keeps_refresh_token_when_not_rotated(aioclient_mock, session):
+    aioclient_mock.post(f"{BASE}/api/v1/token/refresh", json={"accessToken": "acc2"})
+    client = ElectroluxApiClient(session, "key", "acc", "ref")
+    await client._async_refresh(force=True)
+    assert client.tokens == Tokens("acc2", "ref")
+
+
+async def test_expiring_token_is_refreshed_before_request(aioclient_mock, session):
+    fresh = _jwt(43200)
+    aioclient_mock.post(
+        f"{BASE}/api/v1/token/refresh", json={"accessToken": fresh, "refreshToken": "ref2"}
+    )
+    aioclient_mock.get(f"{BASE}/api/v1/appliances", json=[])
+    client = ElectroluxApiClient(session, "key", _jwt(30), "ref")
+    await client.async_get_appliances()
+    assert client.tokens == Tokens(fresh, "ref2")
+    # refresh first, then the GET with the new token
+    assert aioclient_mock.mock_calls[1][3]["Authorization"] == f"Bearer {fresh}"
+
+
+async def test_valid_token_is_not_refreshed(aioclient_mock, session):
+    aioclient_mock.get(f"{BASE}/api/v1/appliances", json=[])
+    token = _jwt(3600)
+    client = ElectroluxApiClient(session, "key", token, "ref")
+    await client.async_get_appliances()
+    assert aioclient_mock.call_count == 1
+
+
+class _StreamResp:
+    """Minimal aiohttp-like SSE response: iterates the given byte lines."""
+
+    def __init__(self, status, lines, text=""):
+        self.status = status
+        self._lines = lines
+        self._text = text
+        self.headers = {}
+
+    @property
+    def content(self):
+        lines = self._lines
+
+        class _C:
+            def __aiter__(self):
+                self._it = iter(lines)
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        return _C()
+
+    async def text(self):
+        return self._text
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _SseSession:
+    def __init__(self, resp):
+        self.resp = resp
+        self.get_headers = None
+
+    def request(self, method, url, **kw):  # livestream config
+        return _ctx_returning({"url": "https://stream.example/events", "appliances": []})
+
+    def get(self, url, headers=None, **kw):
+        self.get_headers = headers
+        return self.resp
+
+
+async def test_sse_requests_event_stream_and_parses_events():
+    resp = _StreamResp(200, [b": keepalive\n", b"data: {\"applianceId\": \"a\",\n",
+                             b"data: \"property\": \"mode\", \"value\": \"COOL\"}\n", b"\n"])
+    sess = _SseSession(resp)
+    client = ElectroluxApiClient(sess, "key", "acc", "ref")
+    events = []
+    with pytest.raises(ElectroluxStreamClosed):
+        async for ev in client.async_iter_events():
+            events.append(ev)
+    assert events == [{"applianceId": "a", "property": "mode", "value": "COOL"}]
+    assert sess.get_headers["Accept"] == "text/event-stream"
+    assert sess.get_headers["x-api-key"] == "key"
+
+
+async def test_sse_non_200_reports_status_and_body():
+    sess = _SseSession(_StreamResp(429, [], text="Too many connections"))
+    client = ElectroluxApiClient(sess, "key", "acc", "ref")
+    with pytest.raises(ElectroluxApiError) as exc:
+        async for _ in client.async_iter_events():
+            pass
+    assert exc.value.status == 429
+    assert "Too many connections" in str(exc.value)

@@ -267,9 +267,12 @@ async def test_sse_loop_applies_event(hass):
     task = asyncio.create_task(coord.async_run_sse())
     await asyncio.sleep(0.05)
     assert coord.data[aid].reported["mode"] == "DRY"
+    assert coord.sse_connected is True
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    await hass.async_block_till_done()
+    await coord.async_shutdown()
 
 
 async def test_send_command_execute_not_stored_in_reported(hass):
@@ -318,3 +321,137 @@ async def test_sse_reconnect_backoff_grows_on_immediate_failures(hass):
 
     # 10 → 20 → 40 → 80 : doubling each immediate failure
     assert sleeps[:4] == [10, 20, 40, 80]
+
+
+# --- v0.1.2 ------------------------------------------------------------------
+
+
+async def test_sse_auth_error_stops_loop_and_starts_reauth(hass, caplog):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = _mock_client()
+
+    async def dead_creds():
+        raise ElectroluxAuthError("Token refresh rejected (401)")
+        yield  # pragma: no cover
+
+    client.async_iter_events = dead_creds
+    coord = ElectroluxCoordinator(hass, entry, client)
+    coord.data = await coord._async_update_data()
+    with patch.object(entry, "async_start_reauth") as reauth:
+        # returns instead of looping forever
+        await asyncio.wait_for(coord.async_run_sse(), timeout=1)
+    reauth.assert_called_once()
+    assert coord.sse_connected is False
+    assert "credentials rejected" in caplog.text
+
+
+async def test_sse_logs_cause_once_not_every_attempt(hass, caplog):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = _mock_client()
+
+    async def server_closes():
+        from custom_components.electrolux_ac.api import ElectroluxStreamClosed
+
+        raise ElectroluxStreamClosed("SSE stream closed by server")
+        yield  # pragma: no cover
+
+    client.async_iter_events = server_closes
+    coord = ElectroluxCoordinator(hass, entry, client)
+    coord.data = await coord._async_update_data()
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay, *a, **k):
+        sleeps.append(delay)
+        if len(sleeps) >= 4:
+            raise asyncio.CancelledError
+
+    with patch("custom_components.electrolux_ac.coordinator.asyncio.sleep", fake_sleep):
+        with pytest.raises(asyncio.CancelledError):
+            await coord.async_run_sse()
+    warnings = [r for r in caplog.records if "dropped right after" in r.getMessage()]
+    assert len(warnings) == 1  # first failure only (cap not reached yet)
+    assert "closed by server" in warnings[0].getMessage()
+    assert coord.sse_last_error == "SSE stream closed by server"
+
+
+async def test_sse_backoff_resets_after_data_received(hass):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = _mock_client()
+    aid = "999011524_00:94700001-443E070ABC12"
+
+    async def one_then_close():
+        yield {"applianceId": aid, "property": "mode", "value": "DRY"}
+
+    client.async_iter_events = one_then_close
+    coord = ElectroluxCoordinator(hass, entry, client)
+    coord.data = await coord._async_update_data()
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay, *a, **k):
+        sleeps.append(delay)
+        if len(sleeps) >= 3:
+            raise asyncio.CancelledError
+
+    with patch("custom_components.electrolux_ac.coordinator.asyncio.sleep", fake_sleep):
+        with pytest.raises(asyncio.CancelledError):
+            await coord.async_run_sse()
+    assert sleeps == [10, 10, 10]  # healthy stream → no exponential growth
+    await hass.async_block_till_done()
+    await coord.async_shutdown()
+
+
+async def test_state_failure_keeps_last_known_for_that_appliance(hass, caplog):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = _mock_client()
+    coord = ElectroluxCoordinator(hass, entry, client)
+    coord.data = await coord._async_update_data()
+    client.async_get_state = AsyncMock(
+        side_effect=ElectroluxApiError("API error 500", status=500)
+    )
+    # single appliance and it failed → whole update fails (UpdateFailed)
+    with pytest.raises(UpdateFailed):
+        await coord._async_update_data()
+
+
+async def test_state_failure_partial_keeps_previous(hass, caplog):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = _mock_client()
+    coord = ElectroluxCoordinator(hass, entry, client)
+    coord.data = await coord._async_update_data()
+    aid = next(iter(coord.data))
+    # fake a second appliance that keeps answering
+    coord._appliance_ids = [aid, "other"]
+    coord._appliance_by_id["other"] = {**coord._appliance_by_id[aid], "applianceId": "other"}
+    coord._info["other"] = coord._info[aid]
+    coord.data = {**coord.data, "other": coord.data[aid]}
+    state_ok = _load("state.json")
+
+    async def state(appliance_id):
+        if appliance_id == aid:
+            raise ElectroluxApiError("API error 500", status=500)
+        return state_ok
+
+    client.async_get_state = state
+    data = await coord._async_update_data()
+    assert data[aid] is coord.data[aid]  # last-known kept
+    assert "keeping last-known state" in caplog.text
+
+
+async def test_command_5xx_triggers_resync(hass):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = _mock_client()
+    coord = ElectroluxCoordinator(hass, entry, client)
+    coord.data = await coord._async_update_data()
+    client.async_send_command = AsyncMock(side_effect=ElectroluxApiError("API error 500", status=500))
+    aid = next(iter(coord.data))
+    with patch.object(coord, "async_request_refresh", AsyncMock()) as refresh:
+        with pytest.raises(HomeAssistantError):
+            await coord.async_send_command(aid, {"mode": "COOL"})
+        await hass.async_block_till_done()
+    refresh.assert_called_once()

@@ -52,9 +52,9 @@ def test_hvac_modes_from_capabilities():
 def test_current_and_target_celsius():
     coord, aid = _coord_with_data()
     entity = ElectroluxClimate(coord, aid)
-    assert entity.temperature_unit == UnitOfTemperature.CELSIUS
-    assert entity.current_temperature == 22
-    assert entity.target_temperature == 21
+    assert entity.native_temperature_unit == UnitOfTemperature.CELSIUS
+    assert entity.native_current_temperature == 22
+    assert entity.native_target_temperature == 21
     assert entity.min_temp == 15.56
     assert entity.max_temp == 32.22
 
@@ -115,9 +115,9 @@ def _coord_fahrenheit():
 def test_fahrenheit_unit_and_values():
     coord, aid = _coord_fahrenheit()
     entity = ElectroluxClimate(coord, aid)
-    assert entity.temperature_unit == UnitOfTemperature.FAHRENHEIT
-    assert entity.current_temperature == 72
-    assert entity.target_temperature == 70
+    assert entity.native_temperature_unit == UnitOfTemperature.FAHRENHEIT
+    assert entity.native_current_temperature == 72
+    assert entity.native_target_temperature == 70
     # F capability from fixture: min 60 / max 90
     assert entity.min_temp == 60
     assert entity.max_temp == 90
