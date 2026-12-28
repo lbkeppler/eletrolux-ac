@@ -47,6 +47,14 @@
           }
         }
       }
+    },
+    "binary_sensor": {
+      "cloud_sync": {
+        "default": "mdi:cloud-check-outline",
+        "state": {
+          "on": "mdi:cloud-alert-outline"
+        }
+      }
     }
   }
 }

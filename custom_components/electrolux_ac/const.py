@@ -32,6 +32,11 @@ SSE_RECONNECT_SECONDS = 10
 SSE_RECONNECT_MAX_SECONDS = 300
 # Consider the stream "healthy" (reset backoff) after this many seconds connected.
 SSE_HEALTHY_SECONDS = 60
+# Cloud-freeze detection (see sync.py): a forwarded command must show up in
+# the reported state within this window, and a connected appliance should
+# report *something* at least this often.
+CLOUD_CONFIRM_SECONDS = 180
+CLOUD_NO_UPDATE_SECONDS = 24 * 3600
 # While the stream keeps failing, repeat the warning at most this often.
 SSE_WARNING_INTERVAL = 3600
 

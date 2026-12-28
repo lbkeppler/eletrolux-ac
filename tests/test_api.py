@@ -552,3 +552,14 @@ async def test_sse_non_200_reports_status_and_body():
             pass
     assert exc.value.status == 429
     assert "Too many connections" in str(exc.value)
+
+
+async def test_send_command_reports_whether_it_was_forwarded(aioclient_mock, session):
+    aid = "app1"
+    aioclient_mock.put(f"{BASE}/api/v1/appliances/{aid}/command", status=202,
+                       json={"message": "Appliance already in desired state"})
+    client = ElectroluxApiClient(session, "key", "acc", "ref")
+    assert await client.async_send_command(aid, {"targetTemperatureC": 21}) is False
+    aioclient_mock.clear_requests()
+    aioclient_mock.put(f"{BASE}/api/v1/appliances/{aid}/command", status=200, text="")
+    assert await client.async_send_command(aid, {"targetTemperatureC": 22}) is True

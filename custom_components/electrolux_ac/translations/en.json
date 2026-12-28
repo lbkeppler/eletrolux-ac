@@ -118,6 +118,9 @@
       },
       "clean_air_mode": {
         "name": "Clean air"
+      },
+      "cloud_sync": {
+        "name": "Cloud sync"
       }
     },
     "climate": {
@@ -140,6 +143,17 @@
           }
         }
       }
+    }
+  },
+  "issues": {
+    "cloud_stale": {
+      "title": "{name}: Electrolux cloud stopped receiving updates",
+      "description": "The Electrolux cloud is no longer receiving the state of **{name}**. The appliance still accepts some commands, but the state shown in Home Assistant (and in the official app) is frozen, and commands equal to that frozen value are dropped by the cloud.\n\nThis is a known appliance/cloud issue that only a restart fixes: switch the air conditioner off at the breaker or the plug for about one minute, then on again. This warning clears by itself once the appliance reports again."
+    }
+  },
+  "exceptions": {
+    "cloud_stale_command": {
+      "message": "The Electrolux cloud has a frozen state for {name} and did not forward this command. Power-cycle the air conditioner (breaker or plug, ~1 minute) to restore it."
     }
   }
 }

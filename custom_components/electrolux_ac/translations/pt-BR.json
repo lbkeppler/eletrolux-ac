@@ -118,6 +118,9 @@
       },
       "clean_air_mode": {
         "name": "Ar limpo"
+      },
+      "cloud_sync": {
+        "name": "Sincronização com a nuvem"
       }
     },
     "climate": {
@@ -140,6 +143,17 @@
           }
         }
       }
+    }
+  },
+  "issues": {
+    "cloud_stale": {
+      "title": "{name}: a nuvem da Electrolux parou de receber atualizações",
+      "description": "A nuvem da Electrolux não está mais recebendo o estado de **{name}**. O aparelho ainda aceita alguns comandos, mas o estado mostrado no Home Assistant (e no app oficial) está congelado, e comandos iguais a esse valor congelado são descartados pela nuvem.\n\nÉ um problema conhecido do aparelho com a nuvem que só se resolve reiniciando: desligue o ar-condicionado no disjuntor ou na tomada por cerca de 1 minuto e ligue de novo. Este aviso some sozinho quando o aparelho voltar a informar o estado."
+    }
+  },
+  "exceptions": {
+    "cloud_stale_command": {
+      "message": "A nuvem da Electrolux está com o estado de {name} congelado e não repassou este comando. Reinicie o ar-condicionado (disjuntor ou tomada, ~1 minuto) para normalizar."
     }
   }
 }

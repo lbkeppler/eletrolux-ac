@@ -318,13 +318,22 @@ class ElectroluxApiClient:
 
     async def async_send_command(
         self, appliance_id: str, command: dict[str, Any]
-    ) -> None:
+    ) -> bool:
+        """Send a command; return False if the cloud skipped it as a no-op.
+
+        The API answers ``202 {"message": "Appliance already in desired
+        state"}`` when the requested values equal the state *it has cached*,
+        and then does NOT forward anything to the appliance. When that cache is
+        stale (appliance stopped reporting) the command is silently dropped, so
+        the caller needs to know.
+        """
         # Two attempts only: a gateway 504 arrives after ~30 s, and a user
         # waiting on a thermostat tap should not wait 90 s for the third.
-        await self._request(
+        result = await self._request(
             "PUT", _COMMAND.format(id=appliance_id), json_body=command,
             attempts=COMMAND_ATTEMPTS,
         )
+        return not _is_already_in_state(result)
 
     async def async_get_livestream_config(self) -> dict[str, Any]:
         return await self._request("GET", _LIVESTREAM)
@@ -399,6 +408,13 @@ def _is_retryable(err: "ElectroluxApiError") -> bool:
         return True
     message = str(err)
     return _is_timeout_message(message) or message.startswith("Connection error")
+
+
+def _is_already_in_state(result: Any) -> bool:
+    """True for the API's 'Appliance already in desired state' no-op answer."""
+    if not isinstance(result, dict):
+        return False
+    return "already in desired state" in str(result.get("message", "")).lower()
 
 
 def _short(url: str) -> str:
