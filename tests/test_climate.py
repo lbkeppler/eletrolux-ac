@@ -299,3 +299,12 @@ def test_real_ac_hvac_modes():
     assert HVACMode.COOL in entity.hvac_modes
     assert HVACMode.FAN_ONLY in entity.hvac_modes
     assert HVACMode.DRY not in entity.hvac_modes
+
+
+def test_translation_key_keeps_device_name():
+    # translation_key only drives fan/swing labels and icons; the entity name
+    # must stay the device name (explicit None).
+    coord, aid = _coord_real_ac()
+    entity = ElectroluxClimate(coord, aid)
+    assert entity.translation_key == "air_conditioner"
+    assert entity._attr_name is None

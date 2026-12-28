@@ -48,6 +48,11 @@ An Electrolux developer API key and JWT tokens. Get them at
 
 ## Changelog
 
+### 0.1.3
+- Climate: translated fan speeds (Auto/Low/Medium/High/Turbo) and swing
+  states in English and Portuguese, with matching icons — Turbo no longer
+  shows as a blank icon in the thermostat card.
+
 ### 0.1.2
 - Livestream: request `text/event-stream` (the stream was being closed right
   after opening), resync state on every reconnect, log the real cause of each

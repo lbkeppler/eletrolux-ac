@@ -32,3 +32,16 @@ def test_ptbr_translations_valid_json():
 def test_icons_valid_json():
     data = json.loads((BASE / "icons.json").read_text(encoding="utf-8"))
     assert "entity" in data
+
+
+def test_climate_fan_and_swing_modes_translated():
+    """Every fan/swing token the climate entity can expose has a label + icon."""
+    tokens = {"auto", "low", "medium", "high", "turbo"}
+    for lang in ("en", "pt-BR"):
+        data = json.loads((BASE / "translations" / f"{lang}.json").read_text(encoding="utf-8"))
+        attrs = data["entity"]["climate"]["air_conditioner"]["state_attributes"]
+        assert set(attrs["fan_mode"]["state"]) == tokens
+        assert set(attrs["swing_mode"]["state"]) == {"on", "off"}
+    icons = json.loads((BASE / "icons.json").read_text(encoding="utf-8"))
+    fan_icons = icons["entity"]["climate"]["air_conditioner"]["state_attributes"]["fan_mode"]["state"]
+    assert set(fan_icons) == tokens

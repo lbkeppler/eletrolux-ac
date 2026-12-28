@@ -59,6 +59,9 @@ class ElectroluxClimate(ElectroluxEntity, ClimateEntity):
     """An Electrolux air conditioner."""
 
     _attr_name = None
+    # Only for state-attribute translations/icons (fan_mode, swing_mode); the
+    # entity keeps the device name because _attr_name is explicitly None.
+    _attr_translation_key = "air_conditioner"
     _enable_turn_on_off_backwards_compatibility = False
 
     def __init__(self, coordinator, appliance_id) -> None:
