@@ -32,7 +32,9 @@
   },
   "entity": {
     "sensor": {
-      "ambient_temperature": {"name": "Temperatura ambiente"},
+      "ambient_temperature": {
+        "name": "Temperatura ambiente"
+      },
       "filter_state": {
         "name": "Filtro",
         "state": {
@@ -42,9 +44,15 @@
           "buy": "Comprar novo"
         }
       },
-      "link_quality": {"name": "Sinal Wi-Fi"},
-      "appliance_state": {"name": "Estado do aparelho"},
-      "current_energy_use_percent": {"name": "Consumo de energia"},
+      "link_quality": {
+        "name": "Sinal Wi-Fi"
+      },
+      "appliance_state": {
+        "name": "Estado do aparelho"
+      },
+      "current_energy_use_percent": {
+        "name": "Consumo de energia"
+      },
       "evaporator_defrost_state": {
         "name": "Estado de degelo",
         "state": {
@@ -54,15 +62,33 @@
       }
     },
     "switch": {
-      "sleep_mode": {"name": "Modo noturno"},
-      "clean_air_mode": {"name": "Ar limpo"},
-      "ui_lock_mode": {"name": "Trava do painel"},
-      "scheduler_mode": {"name": "Agendador"},
-      "display_light": {"name": "Luz do display"},
-      "auto_sense_mode": {"name": "Sensor automático"},
-      "batch_scheduler_mode": {"name": "Agendador"},
-      "comfort_air": {"name": "Ar confortável"},
-      "sound_volume": {"name": "Sons"}
+      "sleep_mode": {
+        "name": "Modo noturno"
+      },
+      "clean_air_mode": {
+        "name": "Ar limpo"
+      },
+      "ui_lock_mode": {
+        "name": "Trava do painel"
+      },
+      "scheduler_mode": {
+        "name": "Agendador"
+      },
+      "display_light": {
+        "name": "Luz do display"
+      },
+      "auto_sense_mode": {
+        "name": "Sensor automático"
+      },
+      "batch_scheduler_mode": {
+        "name": "Agendador"
+      },
+      "comfort_air": {
+        "name": "Ar confortável"
+      },
+      "sound_volume": {
+        "name": "Sons"
+      }
     },
     "select": {
       "flap_position": {
@@ -79,12 +105,41 @@
       }
     },
     "number": {
-      "display_light": {"name": "Luz do display"},
-      "stop_time": {"name": "Temporizador de desligamento"}
+      "display_light": {
+        "name": "Luz do display"
+      },
+      "stop_time": {
+        "name": "Temporizador de desligamento"
+      }
     },
     "binary_sensor": {
-      "connectivity": {"name": "Conectividade"},
-      "clean_air_mode": {"name": "Ar limpo"}
+      "connectivity": {
+        "name": "Conectividade"
+      },
+      "clean_air_mode": {
+        "name": "Ar limpo"
+      }
+    },
+    "climate": {
+      "air_conditioner": {
+        "state_attributes": {
+          "fan_mode": {
+            "state": {
+              "auto": "Automático",
+              "low": "Baixa",
+              "medium": "Média",
+              "high": "Alta",
+              "turbo": "Turbo"
+            }
+          },
+          "swing_mode": {
+            "state": {
+              "on": "Oscilando",
+              "off": "Parada"
+            }
+          }
+        }
+      }
     }
   }
 }

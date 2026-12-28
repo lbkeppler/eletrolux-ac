@@ -1,15 +1,52 @@
 {
   "entity": {
     "switch": {
-      "sleep_mode": {"default": "mdi:power-sleep"},
-      "clean_air_mode": {"default": "mdi:air-purifier"},
-      "ui_lock_mode": {"default": "mdi:lock"},
-      "scheduler_mode": {"default": "mdi:calendar-clock"},
-      "display_light": {"default": "mdi:television-ambient-light"}
+      "sleep_mode": {
+        "default": "mdi:power-sleep"
+      },
+      "clean_air_mode": {
+        "default": "mdi:air-purifier"
+      },
+      "ui_lock_mode": {
+        "default": "mdi:lock"
+      },
+      "scheduler_mode": {
+        "default": "mdi:calendar-clock"
+      },
+      "display_light": {
+        "default": "mdi:television-ambient-light"
+      }
     },
     "sensor": {
-      "filter_state": {"default": "mdi:air-filter"},
-      "link_quality": {"default": "mdi:wifi"}
+      "filter_state": {
+        "default": "mdi:air-filter"
+      },
+      "link_quality": {
+        "default": "mdi:wifi"
+      }
+    },
+    "climate": {
+      "air_conditioner": {
+        "state_attributes": {
+          "fan_mode": {
+            "default": "mdi:fan",
+            "state": {
+              "auto": "mdi:fan-auto",
+              "low": "mdi:fan-speed-1",
+              "medium": "mdi:fan-speed-2",
+              "high": "mdi:fan-speed-3",
+              "turbo": "mdi:fan-plus"
+            }
+          },
+          "swing_mode": {
+            "default": "mdi:arrow-oscillating",
+            "state": {
+              "on": "mdi:arrow-oscillating",
+              "off": "mdi:arrow-oscillating-off"
+            }
+          }
+        }
+      }
     }
   }
 }
