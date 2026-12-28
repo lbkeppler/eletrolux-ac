@@ -43,10 +43,26 @@ An Electrolux developer API key and JWT tokens. Get them at
 - Refresh tokens are **single use** and the free tier allows **one SSE
   channel**: do not share the same tokens/API key with another integration
   or script, or the livestream will keep being closed right after it opens.
+- If the appliance stops reporting to the cloud (state frozen even in the
+  official app), the **Cloud sync** sensor turns on and a Repairs warning
+  appears: power-cycle the air conditioner (breaker/plug, ~1 minute).
 - Transient API errors (500/502/503/504/429, timeouts) are retried
   automatically, and the server's answer is included in the log line.
 
 ## Changelog
+
+### 0.1.4
+- Detects when the Electrolux cloud stops receiving updates from the
+  appliance — a known appliance/cloud fault where the AC still obeys
+  commands but its reported state (in Home Assistant *and* the official app)
+  freezes until it is power-cycled:
+  - new diagnostic **Cloud sync** problem sensor and a **Repairs** warning
+    telling you to power-cycle the AC; both clear by themselves once the
+    appliance reports again;
+  - a command the cloud drops as "already in desired state" because of the
+    frozen value now shows a clear error instead of silently doing nothing;
+  - the thermostat keeps the value you sent instead of snapping back to the
+    frozen one after every poll.
 
 ### 0.1.3
 - Climate: translated fan speeds (Auto/Low/Medium/High/Turbo) and swing

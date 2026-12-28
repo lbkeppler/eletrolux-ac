@@ -85,7 +85,7 @@ def _mock_client():
     client.async_get_info = AsyncMock(return_value=_load("info.json"))
     client.async_get_info_with_retry = AsyncMock(return_value=_load("info.json"))
     client.async_get_state = AsyncMock(return_value=_load("state.json"))
-    client.async_send_command = AsyncMock()
+    client.async_send_command = AsyncMock(return_value=True)
     return client
 
 
@@ -233,6 +233,7 @@ async def test_send_command_optimistic_update(hass):
     aid = "999011524_00:94700001-443E070ABC12"
     await coord.async_send_command(aid, {"mode": "AUTO"})
     assert coord.data[aid].reported["mode"] == "AUTO"
+    await coord.async_shutdown()
 
 
 async def test_send_command_406_raises_home_assistant_error(hass):
@@ -289,6 +290,7 @@ async def test_send_command_execute_not_stored_in_reported(hass):
     assert reported["applianceState"] == "RUNNING"
     await coord.async_send_command(aid, {"executeCommand": "OFF"})
     assert coord.data[aid].reported["applianceState"] == "OFF"
+    await coord.async_shutdown()
 
 
 async def test_sse_reconnect_backoff_grows_on_immediate_failures(hass):
@@ -455,3 +457,65 @@ async def test_command_5xx_triggers_resync(hass):
             await coord.async_send_command(aid, {"mode": "COOL"})
         await hass.async_block_till_done()
     refresh.assert_called_once()
+
+
+# --- v0.1.4: cloud-freeze detection -------------------------------------------
+
+
+async def test_dropped_command_on_frozen_cloud_raises_and_opens_issue(hass):
+    from homeassistant.helpers import issue_registry as ir
+
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = _mock_client()
+    coord = ElectroluxCoordinator(hass, entry, client)
+    coord.data = await coord._async_update_data()
+    aid = next(iter(coord.data))
+    frozen = coord.data[aid].reported["targetTemperatureC"]
+
+    await coord.async_send_command(aid, {"targetTemperatureC": frozen + 1})
+    assert coord.data[aid].reported["targetTemperatureC"] == frozen + 1
+
+    # cloud still caches the old value → answers "already in desired state"
+    client.async_send_command = AsyncMock(return_value=False)
+    with pytest.raises(HomeAssistantError) as exc:
+        await coord.async_send_command(aid, {"targetTemperatureC": frozen})
+    assert exc.value.translation_key == "cloud_stale_command"
+    assert aid in coord.sync.stale
+    assert ir.async_get(hass).async_get_issue(DOMAIN, f"cloud_stale_{aid}") is not None
+
+    # the appliance reports again (power-cycled) → issue clears on next poll
+    state = _load("state.json")
+    state["properties"]["reported"]["ambientTemperatureC"] = 30
+    client.async_get_state = AsyncMock(return_value=state)
+    coord.data = await coord._async_update_data()
+    assert aid not in coord.sync.stale
+    assert ir.async_get(hass).async_get_issue(DOMAIN, f"cloud_stale_{aid}") is None
+    await coord.async_shutdown()
+
+
+async def test_already_in_state_without_conflict_is_silent(hass):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = _mock_client()
+    client.async_send_command = AsyncMock(return_value=False)
+    coord = ElectroluxCoordinator(hass, entry, client)
+    coord.data = await coord._async_update_data()
+    aid = next(iter(coord.data))
+    current = coord.data[aid].reported["targetTemperatureC"]
+    await coord.async_send_command(aid, {"targetTemperatureC": current})  # no raise
+    assert aid not in coord.sync.stale
+
+
+async def test_poll_does_not_revert_commanded_value(hass):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    client = _mock_client()
+    coord = ElectroluxCoordinator(hass, entry, client)
+    coord.data = await coord._async_update_data()
+    aid = next(iter(coord.data))
+    frozen = coord.data[aid].reported["targetTemperatureC"]
+    await coord.async_send_command(aid, {"targetTemperatureC": frozen + 2})
+    coord.data = await coord._async_update_data()  # cloud still returns old state
+    assert coord.data[aid].reported["targetTemperatureC"] == frozen + 2
+    await coord.async_shutdown()

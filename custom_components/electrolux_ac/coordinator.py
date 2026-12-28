@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import logging
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
@@ -19,19 +23,18 @@ from .api import (
     ElectroluxStreamClosed,
 )
 from .const import (
-    CONNECTION_CONNECTED,  # noqa: F401  (kept for helper parity/back-compat)
+    CLOUD_CONFIRM_SECONDS,
+    CLOUD_NO_UPDATE_SECONDS,
+    CONNECTION_CONNECTED,
     DOMAIN,
     POLL_INTERVAL_MINUTES,
-    PROP_APPLIANCE_STATE,
-    PROP_EXECUTE_COMMAND,
     SSE_HEALTHY_SECONDS,
     SSE_RECONNECT_MAX_SECONDS,
     SSE_RECONNECT_SECONDS,
     SSE_WARNING_INTERVAL,
-    STATE_OFF,
-    STATE_RUNNING,
 )
 from .models import ApplianceData, ElectroluxConfigEntry
+from .sync import REASON_COMMAND_DROPPED, CloudSyncTracker
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -122,8 +125,12 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
         # Diagnostics for the livestream (also logged on state changes).
         self.sse_connected = False
         self.sse_last_error: str | None = None
+        # Detects appliances whose cloud state froze (see sync.py).
+        self.sync = CloudSyncTracker(CLOUD_CONFIRM_SECONDS, CLOUD_NO_UPDATE_SECONDS)
+        self._timers: list[Callable[[], None]] = []
 
     async def _async_update_data(self) -> dict[str, ApplianceData]:
+        stale_before = set(self.sync.stale)
         try:
             if not self._discovered:
                 await self._async_discover()
@@ -149,9 +156,17 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
                     errors.append(err)
                     result[aid] = previous
                     continue
-                result[aid] = parse_appliance(appliance, self._info[aid], state)
+                parsed = parse_appliance(appliance, self._info[aid], state)
+                self.sync.observe(aid, parsed.reported)
+                self.sync.evaluate(
+                    aid, parsed.connection_state == CONNECTION_CONNECTED
+                )
+                result[aid] = dataclasses.replace(
+                    parsed, reported=self.sync.overlay(aid)
+                )
             if errors and len(errors) == len(self._appliance_ids):
                 raise errors[0]
+            self._sync_transitions(stale_before, result)
             return result
         except ElectroluxAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
@@ -302,8 +317,18 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
         aid = event.get("applianceId")
         if not aid or self.data is None or aid not in self.data:
             return
+        prop = event.get("property")
         new_data = dict(self.data)
-        new_data[aid] = apply_sse_event(self.data[aid], event)
+        if prop in ("connectionState", "connectivityState") or prop is None:
+            new_data[aid] = apply_sse_event(self.data[aid], event)
+        elif event.get("value") is not None:
+            stale_before = set(self.sync.stale)
+            # A device-originated property change: the cloud is receiving.
+            self.sync.observe_event(aid, prop, event["value"])
+            new_data[aid] = dataclasses.replace(
+                self.data[aid], reported=self.sync.overlay(aid)
+            )
+            self._sync_transitions(stale_before, new_data)
         # Update state and notify entities WITHOUT rescheduling the poll —
         # async_set_updated_data would reset the 5-min timer, and a chatty SSE
         # stream would then starve the reconciliation poll forever. See the
@@ -315,7 +340,7 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
         self, appliance_id: str, command: dict
     ) -> None:
         try:
-            await self.client.async_send_command(appliance_id, command)
+            delivered = await self.client.async_send_command(appliance_id, command)
         except ElectroluxCommandError as err:
             raise HomeAssistantError(
                 f"Command rejected: {err.detail or err}"
@@ -328,29 +353,73 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
 
         if self.data is None or appliance_id not in self.data:
             return
-        current = self.data[appliance_id]
-        new_reported = dict(current.reported)
-        for key, value in command.items():
-            # executeCommand is write-only — the device never reports it, so
-            # only derive applianceState from it, don't store the raw key.
-            if key == PROP_EXECUTE_COMMAND:
-                new_reported[PROP_APPLIANCE_STATE] = (
-                    STATE_RUNNING if value == "ON" else STATE_OFF
+
+        if not delivered:
+            # "Already in desired state": the cloud compared against its cached
+            # state and forwarded nothing. Fine if that cache is right; if it
+            # contradicts what the appliance was last told, the cache is frozen
+            # and the user's command was silently lost — say so.
+            if self.sync.conflicts(appliance_id, command):
+                stale_before = set(self.sync.stale)
+                self.sync.mark_stale(appliance_id, REASON_COMMAND_DROPPED)
+                self._sync_transitions(stale_before, self.data)
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="cloud_stale_command",
+                    translation_placeholders={"name": self.data[appliance_id].name},
                 )
-                continue
-            new_reported[key] = value
-        updated = ApplianceData(
-            appliance_id=current.appliance_id,
-            name=current.name,
-            brand=current.brand,
-            model=current.model,
-            sw_version=current.sw_version,
-            capabilities=current.capabilities,
-            reported=new_reported,
-            connection_state=current.connection_state,
-        )
+            return
+
+        self.sync.record_command(appliance_id, command)
         new_data = dict(self.data)
-        new_data[appliance_id] = updated
+        new_data[appliance_id] = dataclasses.replace(
+            self.data[appliance_id], reported=self.sync.overlay(appliance_id)
+        )
         # Same as _handle_event: push optimistically without resetting the poll.
         self.data = new_data
         self.async_update_listeners()
+        # Check shortly after the confirmation window whether the cloud saw it.
+        self._timers.append(
+            async_call_later(
+                self.hass, CLOUD_CONFIRM_SECONDS + 5, self._confirm_check
+            )
+        )
+
+    @callback
+    def _confirm_check(self, _now) -> None:
+        self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def _sync_transitions(
+        self, stale_before: set[str], data: dict[str, ApplianceData]
+    ) -> None:
+        """Log + raise/clear the repair issue when an appliance's cloud state
+        freezes or recovers."""
+        stale_now = set(self.sync.stale)
+        for aid in stale_now - stale_before:
+            name = data[aid].name if aid in data else aid
+            info = self.sync.stale[aid]
+            _LOGGER.warning(
+                "The Electrolux cloud is no longer receiving updates from %s "
+                "(%s). Commands may be ignored until the appliance is "
+                "power-cycled.", name, info.reason,
+            )
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                f"cloud_stale_{aid}",
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="cloud_stale",
+                translation_placeholders={"name": name},
+            )
+        for aid in stale_before - stale_now:
+            name = data[aid].name if aid in data else aid
+            _LOGGER.info("The Electrolux cloud is receiving updates from %s again", name)
+            ir.async_delete_issue(self.hass, DOMAIN, f"cloud_stale_{aid}")
+
+    async def async_shutdown(self) -> None:
+        for cancel in self._timers:
+            cancel()
+        self._timers.clear()
+        await super().async_shutdown()
