@@ -77,8 +77,16 @@ async def test_set_hvac_mode_cool_sends_on_and_mode():
     coord, aid = _coord_with_data()
     entity = ElectroluxClimate(coord, aid)
     await entity.async_set_hvac_mode(HVACMode.COOL)
+    # Like an IR remote: ON + the whole displayed state in one command.
     coord.async_send_command.assert_awaited_once_with(
-        aid, {"executeCommand": "ON", "mode": "COOL"}
+        aid,
+        {
+            "executeCommand": "ON",
+            "mode": "COOL",
+            "targetTemperatureC": 21,
+            "fanSpeedSetting": "AUTO",
+            "verticalSwing": "OFF",
+        },
     )
 
 
@@ -136,7 +144,16 @@ async def test_turn_on_off():
     coord, aid = _coord_with_data()
     entity = ElectroluxClimate(coord, aid)
     await entity.async_turn_on()
-    coord.async_send_command.assert_awaited_with(aid, {"executeCommand": "ON"})
+    coord.async_send_command.assert_awaited_with(
+        aid,
+        {
+            "executeCommand": "ON",
+            "mode": "COOL",
+            "targetTemperatureC": 21,
+            "fanSpeedSetting": "AUTO",
+            "verticalSwing": "OFF",
+        },
+    )
     await entity.async_turn_off()
     coord.async_send_command.assert_awaited_with(aid, {"executeCommand": "OFF"})
 
@@ -308,3 +325,100 @@ def test_translation_key_keeps_device_name():
     entity = ElectroluxClimate(coord, aid)
     assert entity.translation_key == "air_conditioner"
     assert entity._attr_name is None
+
+
+# ----- full-state power on (IR-remote behaviour) ---------------------------
+
+
+def _command_rejected():
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.electrolux_ac.api import ElectroluxCommandError
+
+    err = HomeAssistantError("Command rejected: Command validation failed")
+    err.__cause__ = ElectroluxCommandError("Command validation failed")
+    return err
+
+
+async def test_real_ac_turn_on_sends_full_state():
+    """The real YI09F is OFF in the fixture but keeps COOL/21/HIGH/swing ON."""
+    coord, aid = _coord_real_ac()
+    entity = ElectroluxClimate(coord, aid)
+    await entity.async_turn_on()
+    coord.async_send_command.assert_awaited_once_with(
+        aid,
+        {
+            "executeCommand": "ON",
+            "mode": "COOL",
+            "targetTemperatureC": 21.0,
+            "fanSpeedSetting": "HIGH",
+            "flapOscillate": "ON",
+        },
+    )
+
+
+async def test_set_hvac_mode_fan_only_omits_setpoint():
+    coord, aid = _coord_real_ac()
+    entity = ElectroluxClimate(coord, aid)
+    await entity.async_set_hvac_mode(HVACMode.FAN_ONLY)
+    sent = coord.async_send_command.await_args.args[1]
+    assert sent["mode"] == "FANONLY"
+    assert "targetTemperatureC" not in sent
+    assert sent["fanSpeedSetting"] == "HIGH"
+
+
+async def test_set_temperature_with_mode_uses_requested_values():
+    from homeassistant.components.climate import ATTR_HVAC_MODE, ATTR_TEMPERATURE
+
+    coord, aid = _coord_real_ac()
+    entity = ElectroluxClimate(coord, aid)
+    await entity.async_set_temperature(
+        **{ATTR_TEMPERATURE: 18, ATTR_HVAC_MODE: HVACMode.COOL}
+    )
+    coord.async_send_command.assert_awaited_once_with(
+        aid,
+        {
+            "executeCommand": "ON",
+            "mode": "COOL",
+            "targetTemperatureC": 18,
+            "fanSpeedSetting": "HIGH",
+            "flapOscillate": "ON",
+        },
+    )
+
+
+async def test_set_temperature_with_mode_off_turns_off():
+    from homeassistant.components.climate import ATTR_HVAC_MODE, ATTR_TEMPERATURE
+
+    coord, aid = _coord_real_ac()
+    entity = ElectroluxClimate(coord, aid)
+    await entity.async_set_temperature(
+        **{ATTR_TEMPERATURE: 18, ATTR_HVAC_MODE: HVACMode.OFF}
+    )
+    coord.async_send_command.assert_awaited_once_with(aid, {"executeCommand": "OFF"})
+
+
+async def test_power_on_falls_back_when_full_command_rejected():
+    from homeassistant.components.climate import ATTR_HVAC_MODE, ATTR_TEMPERATURE
+
+    coord, aid = _coord_real_ac()
+    coord.async_send_command = AsyncMock(side_effect=[_command_rejected(), None])
+    entity = ElectroluxClimate(coord, aid)
+    await entity.async_set_temperature(
+        **{ATTR_TEMPERATURE: 18, ATTR_HVAC_MODE: HVACMode.COOL}
+    )
+    assert coord.async_send_command.await_count == 2
+    coord.async_send_command.assert_awaited_with(
+        aid, {"executeCommand": "ON", "mode": "COOL", "targetTemperatureC": 18}
+    )
+
+
+async def test_power_on_other_errors_are_not_retried():
+    from homeassistant.exceptions import HomeAssistantError
+
+    coord, aid = _coord_real_ac()
+    coord.async_send_command = AsyncMock(side_effect=HomeAssistantError("API error 500"))
+    entity = ElectroluxClimate(coord, aid)
+    with pytest.raises(HomeAssistantError):
+        await entity.async_turn_on()
+    assert coord.async_send_command.await_count == 1

@@ -15,8 +15,10 @@ from homeassistant.components.climate import (
 )
 from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
+from .api import ElectroluxCommandError
 from .capabilities import SWING_KEYS
 from .const import (
     FAN_DISPLAY,
@@ -213,21 +215,84 @@ class ElectroluxClimate(ElectroluxEntity, ClimateEntity):
             return None
         return SWING_ON if val == "ON" else SWING_OFF
 
+    def _full_on_command(
+        self, mode: str | None = None, temperature: float | None = None
+    ) -> dict[str, Any]:
+        """ON plus every setting the entity shows, like an IR remote does.
+
+        The remote always transmits its whole state (mode, temperature, fan,
+        swing), so the unit comes on exactly as displayed. A bare ``ON`` only
+        resumes whatever the appliance last stored, which may not match what
+        Home Assistant shows (e.g. it was changed on the unit, or the cloud
+        cache is stale). Unknown values are left out.
+        """
+        reported = self.appliance.reported
+        caps = self.appliance.capabilities
+        command: dict[str, Any] = {"executeCommand": "ON"}
+
+        if mode is None:
+            current = reported.get(PROP_MODE)
+            if current in HVAC_MODE_MAP and HVAC_MODE_MAP[current] in self.hvac_modes:
+                mode = current
+        if mode is not None:
+            command[PROP_MODE] = mode
+
+        temp_key = PROP_TARGET_TEMP_F if self._fahrenheit else PROP_TARGET_TEMP_C
+        if temperature is None:
+            temperature = reported.get(temp_key)
+        # Fan-only has no setpoint; some units reject one there.
+        if (
+            temperature is not None
+            and temp_key in caps
+            and HVAC_MODE_MAP.get(mode or "") != HVACMode.FAN_ONLY
+        ):
+            command[temp_key] = temperature
+
+        fan = reported.get(PROP_FAN_SPEED)
+        if fan in self._fan_forward:
+            command[PROP_FAN_SPEED] = fan
+
+        if self._swing_prop is not None:
+            swing = reported.get(self._swing_prop)
+            if swing in ("ON", "OFF"):
+                command[self._swing_prop] = swing
+        return command
+
+    async def _async_power_on(
+        self, command: dict[str, Any], keep: tuple[str, ...] = ()
+    ) -> None:
+        """Send a full ON command; if the API refuses the combination, fall
+        back to the minimal ON (+ mode/temperature the caller asked for)."""
+        try:
+            await self.coordinator.async_send_command(self._appliance_id, command)
+        except HomeAssistantError as err:
+            if not isinstance(err.__cause__, ElectroluxCommandError):
+                raise
+            minimal = {
+                k: v
+                for k, v in command.items()
+                if k in ("executeCommand", PROP_MODE, *keep)
+            }
+            if minimal == command:
+                raise
+            _LOGGER.warning(
+                "Full power-on command rejected for %s (%s); retrying with %s",
+                self._appliance_id, err, minimal,
+            )
+            await self.coordinator.async_send_command(self._appliance_id, minimal)
+
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:
             await self.coordinator.async_send_command(
                 self._appliance_id, {"executeCommand": "OFF"}
             )
             return
-        await self.coordinator.async_send_command(
-            self._appliance_id,
-            {"executeCommand": "ON", "mode": HVAC_MODE_MAP_REVERSE[hvac_mode]},
+        await self._async_power_on(
+            self._full_on_command(mode=HVAC_MODE_MAP_REVERSE[hvac_mode])
         )
 
     async def async_turn_on(self) -> None:
-        await self.coordinator.async_send_command(
-            self._appliance_id, {"executeCommand": "ON"}
-        )
+        await self._async_power_on(self._full_on_command())
 
     async def async_turn_off(self) -> None:
         await self.coordinator.async_send_command(
@@ -235,18 +300,26 @@ class ElectroluxClimate(ElectroluxEntity, ClimateEntity):
         )
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        command: dict[str, Any] = {}
-        if (hvac_mode := kwargs.get(ATTR_HVAC_MODE)) is not None:
-            if hvac_mode == HVACMode.OFF:
-                command["executeCommand"] = "OFF"
-            else:
-                command["executeCommand"] = "ON"
-                command["mode"] = HVAC_MODE_MAP_REVERSE[hvac_mode]
-        if (temp := kwargs.get(ATTR_TEMPERATURE)) is not None:
-            key = PROP_TARGET_TEMP_F if self._fahrenheit else PROP_TARGET_TEMP_C
-            command[key] = temp
-        if command:
-            await self.coordinator.async_send_command(self._appliance_id, command)
+        temp = kwargs.get(ATTR_TEMPERATURE)
+        key = PROP_TARGET_TEMP_F if self._fahrenheit else PROP_TARGET_TEMP_C
+        hvac_mode = kwargs.get(ATTR_HVAC_MODE)
+        if hvac_mode == HVACMode.OFF:
+            await self.coordinator.async_send_command(
+                self._appliance_id, {"executeCommand": "OFF"}
+            )
+            return
+        if hvac_mode is not None:
+            await self._async_power_on(
+                self._full_on_command(
+                    mode=HVAC_MODE_MAP_REVERSE[hvac_mode], temperature=temp
+                ),
+                keep=(key,) if temp is not None else (),
+            )
+            return
+        if temp is not None:
+            await self.coordinator.async_send_command(
+                self._appliance_id, {key: temp}
+            )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         token = self._fan_reverse.get(fan_mode)
