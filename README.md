@@ -10,6 +10,9 @@ real-time updates over SSE.
 
 - `climate` entity: on/off, modes (cool/auto/dry/fan-only), target temperature,
   fan speed, vertical swing — all driven by what your unit reports as supported.
+- Turning on works like the IR remote: one command carries ON plus the mode,
+  target temperature, fan speed and swing shown in Home Assistant, so the AC
+  starts exactly as displayed instead of resuming whatever it last stored.
 - Sensors: ambient temperature, filter state, Wi-Fi signal.
 - Switches: sleep mode, clean air, panel lock, scheduler, display light.
 - Connectivity binary sensor.
