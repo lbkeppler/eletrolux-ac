@@ -100,6 +100,44 @@ async def test_duplicate_account_aborts(hass):
     assert result["reason"] == "already_configured"
 
 
+# --- Reauth --------------------------------------------------------------------
+
+NEW_TOKENS = {**USER_INPUT, CONF_REFRESH_TOKEN: "r-new"}
+
+
+async def _start_reauth(hass, unique_id):
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=unique_id, data=USER_INPUT)
+    entry.add_to_hass(hass)
+    result = await entry.start_reauth_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reauth_confirm"
+    return entry, result
+
+
+async def test_reauth_updates_tokens(hass):
+    entry, result = await _start_reauth(hass, "acct-123")
+    with _patch_ok(), patch(
+        "custom_components.electrolux_ac.async_setup_entry", return_value=True
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], NEW_TOKENS
+        )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert entry.data[CONF_REFRESH_TOKEN] == "r-new"
+
+
+async def test_reauth_other_account_aborts(hass):
+    entry, result = await _start_reauth(hass, "someone-else")
+    with _patch_ok():
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], NEW_TOKENS
+        )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "wrong_account"
+    assert entry.data[CONF_REFRESH_TOKEN] == "r"
+
+
 # --- Options: Electrolux account login (app backend) ------------------------
 
 from custom_components.electrolux_ac.const import (

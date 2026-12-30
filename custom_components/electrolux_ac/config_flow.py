@@ -107,7 +107,7 @@ class ElectroluxConfigFlow(ConfigFlow, domain=DOMAIN):
             account_id, errors = await self._validate(user_input)
             if account_id is not None:
                 await self.async_set_unique_id(account_id)
-                self._abort_if_unique_id_mismatch("wrong_account")
+                self._abort_if_unique_id_mismatch(reason="wrong_account")
                 return self.async_update_reload_and_abort(
                     self._get_reauth_entry(), data_updates=user_input
                 )

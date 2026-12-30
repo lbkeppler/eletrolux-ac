@@ -78,6 +78,10 @@ the e-mail empty to turn it off.
 
 ## Changelog
 
+### 0.2.0b2 (beta)
+- Fix: re-authenticating with new tokens failed with "Unknown error"
+  (`_abort_if_unique_id_mismatch` needs `reason=` as a keyword).
+
 ### 0.2.0b1 (beta)
 - Optional Electrolux account login (options flow) for the ONE app backend.
 - New *Air direction* select (fixed 1–6, swing wide/up/middle/down); *Flap
