@@ -25,6 +25,11 @@ PLATFORMS: list[Platform] = [
 CONF_API_KEY = "api_key"
 CONF_ACCESS_TOKEN = "access_token"
 CONF_REFRESH_TOKEN = "refresh_token"
+# Optional Electrolux account login (options flow), used for the app backend
+# (ocp.py) — needed to move the vane on appliances the Developer API rejects.
+CONF_OCP_USERNAME = "ocp_username"
+CONF_OCP_PASSWORD = "ocp_password"
+CONF_OCP_COUNTRY = "ocp_country"
 
 # API network limits
 POLL_INTERVAL_MINUTES = 5
@@ -58,6 +63,8 @@ PROP_DISPLAY_LIGHT = "displayLight"
 PROP_UI_LOCK_MODE = "uiLockMode"
 PROP_SCHEDULER_MODE = "schedulerMode"
 PROP_NETWORK_INTERFACE = "networkInterface"
+PROP_FLAP_POSITION = "flapPosition"
+PROP_FLAP_OSCILLATE = "flapOscillate"
 
 # Values
 UNIT_FAHRENHEIT = "FAHRENHEIT"
@@ -95,3 +102,13 @@ FAN_DISPLAY: dict[str, str] = {
 # drops unknown tokens (e.g. TURBO). Prefer the per-entity maps in climate.py.
 FAN_MODE_MAP: dict[str, str] = dict(FAN_DISPLAY)
 FAN_MODE_MAP_REVERSE: dict[str, str] = {v: k for k, v in FAN_MODE_MAP.items()}
+
+# "Air direction" as the ONE app shows it, for appliances with flapPosition +
+# flapOscillate (e.g. YI09F). Fixed N -> oscillate OFF + position N (1..6).
+# Swing ranges -> oscillate ON + position (from the app's AirDirection enum).
+SWING_RANGES: dict[str, int] = {
+    "swing_wide": 0,
+    "swing_up": 1,
+    "swing_middle": 2,
+    "swing_down": 3,
+}

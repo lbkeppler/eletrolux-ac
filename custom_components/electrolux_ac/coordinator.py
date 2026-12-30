@@ -34,6 +34,7 @@ from .const import (
     SSE_WARNING_INTERVAL,
 )
 from .models import ApplianceData, ElectroluxConfigEntry
+from .ocp import ElectroluxOcpClient, OcpAuthError, OcpError
 from .sync import REASON_COMMAND_DROPPED, CloudSyncTracker
 
 _LOGGER = logging.getLogger(__name__)
@@ -108,6 +109,7 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
         hass: HomeAssistant,
         entry: ElectroluxConfigEntry,
         client: ElectroluxApiClient,
+        ocp: ElectroluxOcpClient | None = None,
     ) -> None:
         super().__init__(
             hass,
@@ -118,6 +120,8 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
             always_update=False,
         )
         self.client = client
+        # Optional app-backend client (account login), see ocp.py.
+        self.ocp = ocp
         self._appliance_ids: list[str] = []
         self._info: dict[str, dict] = {}
         self._appliance_by_id: dict[str, dict] = {}
@@ -346,6 +350,24 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
                 f"Command rejected: {err.detail or err}"
             ) from err
         except ElectroluxApiError as err:
+            # The Developer API gateway fails with 5xx now and then; the app
+            # backend is a separate path to the same appliance, so try it once.
+            if (
+                self.ocp is not None
+                and not isinstance(err, ElectroluxAuthError)
+                and (err.status or 0) >= 500
+            ):
+                _LOGGER.info(
+                    "Developer API failed (%s); sending the command through "
+                    "the Electrolux app API instead", err,
+                )
+                try:
+                    await self._async_ocp_send(appliance_id, [command])
+                except HomeAssistantError:
+                    _LOGGER.debug("App API fallback failed too", exc_info=True)
+                else:
+                    self._apply_optimistic(appliance_id, command)
+                    return
             # A 5xx on /command can still reach the appliance — resync soon so
             # the UI shows what the AC actually did, then report the failure.
             self.hass.async_create_task(self.async_request_refresh())
@@ -370,6 +392,55 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
                 )
             return
 
+        self._apply_optimistic(appliance_id, command)
+
+    async def async_send_app_commands(
+        self, appliance_id: str, commands: list[dict], expected: dict
+    ) -> None:
+        """Send commands through the app backend (account login), in order.
+
+        ``expected`` is what the appliance should then report (e.g. the int
+        ``flapPosition`` for a ``"4"`` sent as text), for the optimistic state.
+        """
+        if self.ocp is None:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="ocp_required"
+            )
+        await self._async_ocp_send(appliance_id, commands)
+        self._apply_optimistic(appliance_id, expected)
+
+    async def _async_ocp_send(self, appliance_id: str, commands: list[dict]) -> None:
+        assert self.ocp is not None
+        issue_id = "ocp_auth_failed"
+        try:
+            for command in commands:
+                await self.ocp.async_send_command(appliance_id, command)
+        except OcpAuthError as err:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key=issue_id,
+            )
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="ocp_auth_failed"
+            ) from err
+        except OcpError as err:
+            self.hass.async_create_task(self.async_request_refresh())
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="ocp_command_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+        ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+    @callback
+    def _apply_optimistic(self, appliance_id: str, command: dict) -> None:
+        """Show a delivered command right away, until the cloud confirms it."""
+        if self.data is None or appliance_id not in self.data:
+            return
         self.sync.record_command(appliance_id, command)
         new_data = dict(self.data)
         new_data[appliance_id] = dataclasses.replace(

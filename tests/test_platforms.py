@@ -44,6 +44,7 @@ def _coord_for(prefix):
     coord = MagicMock()
     coord.data = {data.appliance_id: data}
     coord.last_update_success = True
+    coord.ocp = None  # no Electrolux account login configured
     return coord, data.appliance_id
 
 
@@ -223,7 +224,7 @@ def test_yi09f_select_flap_position_seven_options():
     coord, aid = _real_coord()
     selects = build_selects(coord, aid)
     keys = _keys(selects)
-    assert keys == {"flap_position"}
+    assert keys == {"flap_position", "air_direction"}
     sel = selects[0]
     assert sel.options == [
         "position_0",
@@ -245,6 +246,62 @@ async def test_yi09f_select_set_sends_int_for_numeric_cap():
     await sel.async_select_option("position_3")
     # flapPosition is type=number -> send the int index
     assert coord.async_send_command.calls == [(aid, {"flapPosition": 3})]
+
+
+async def test_yi09f_flap_position_goes_through_app_api_when_logged_in():
+    coord, aid = _real_coord()
+    coord.ocp = object()
+    coord.async_send_command = _AsyncRecorder()
+    coord.async_send_app_commands = _AppRecorder()
+    sel = build_selects(coord, aid)[0]
+    await sel.async_select_option("position_4")
+    # The app sends the position as text; the int is what the AC reports.
+    assert coord.async_send_app_commands.calls == [
+        (aid, [{"flapPosition": "4"}], {"flapPosition": 4})
+    ]
+    assert coord.async_send_command.calls == []
+
+
+def _air(coord, aid):
+    return next(s for s in build_selects(coord, aid) if s._attr_translation_key == "air_direction")
+
+
+def test_yi09f_air_direction_options_and_state():
+    coord, aid = _real_coord()
+    air = _air(coord, aid)
+    assert air.options == [
+        "fixed_1", "fixed_2", "fixed_3", "fixed_4", "fixed_5", "fixed_6",
+        "swing_wide", "swing_up", "swing_middle", "swing_down",
+    ]
+    reported = coord.data[aid].reported
+    reported["flapOscillate"], reported["flapPosition"] = "OFF", 4
+    assert air.current_option == "fixed_4"
+    reported["flapOscillate"], reported["flapPosition"] = "ON", 0
+    assert air.current_option == "swing_wide"
+    reported["flapOscillate"], reported["flapPosition"] = "ON", 2
+    assert air.current_option == "swing_middle"
+    # A combination the app never produces has no option.
+    reported["flapOscillate"], reported["flapPosition"] = "OFF", 0
+    assert air.current_option is None
+
+
+async def test_yi09f_air_direction_sends_like_the_app():
+    coord, aid = _real_coord()
+    coord.async_send_app_commands = _AppRecorder()
+    air = _air(coord, aid)
+    await air.async_select_option("fixed_5")
+    await air.async_select_option("swing_down")
+    assert coord.async_send_app_commands.calls == [
+        (aid, [{"flapOscillate": "OFF"}, {"flapPosition": "5"}],
+         {"flapOscillate": "OFF", "flapPosition": 5}),
+        (aid, [{"flapOscillate": "ON"}, {"flapPosition": "3"}],
+         {"flapOscillate": "ON", "flapPosition": 3}),
+    ]
+
+
+def test_air_direction_absent_without_flap_caps():
+    coord, aid = _coord()
+    assert "air_direction" not in _keys(build_selects(coord, aid))
 
 
 # --- YI09F sensors (generic read) -------------------------------------------
@@ -311,3 +368,13 @@ class _AsyncRecorder:
 
     async def __call__(self, appliance_id, command):
         self.calls.append((appliance_id, command))
+
+
+class _AppRecorder:
+    """Recorder for coordinator.async_send_app_commands."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, appliance_id, commands, expected):
+        self.calls.append((appliance_id, commands, expected))

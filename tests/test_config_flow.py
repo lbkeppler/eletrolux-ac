@@ -98,3 +98,97 @@ async def test_duplicate_account_aborts(hass):
         )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "already_configured"
+
+
+# --- Options: Electrolux account login (app backend) ------------------------
+
+from custom_components.electrolux_ac.const import (
+    CONF_OCP_COUNTRY,
+    CONF_OCP_PASSWORD,
+    CONF_OCP_USERNAME,
+)
+from custom_components.electrolux_ac.ocp import OcpAuthError, OcpError
+
+
+def _options_entry(hass, options=None):
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=USER_INPUT, unique_id="acct-123", options=options or {}
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+def _patch_ocp(side_effect=None):
+    inst = AsyncMock()
+    inst.async_login = AsyncMock(side_effect=side_effect)
+    inst.async_get_appliances = AsyncMock(return_value=[])
+    return patch(
+        "custom_components.electrolux_ac.config_flow.ElectroluxOcpClient",
+        return_value=inst,
+    )
+
+
+async def test_options_saves_validated_login(hass):
+    entry = _options_entry(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    with _patch_ocp() as cls:
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {CONF_OCP_USERNAME: " me@example.com ", CONF_OCP_PASSWORD: "pw", CONF_OCP_COUNTRY: "br"},
+        )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {
+        CONF_OCP_USERNAME: "me@example.com",
+        CONF_OCP_PASSWORD: "pw",
+        CONF_OCP_COUNTRY: "BR",
+    }
+    assert cls.call_args.args[1:] == ("me@example.com", "pw", "BR")
+
+
+async def test_options_wrong_password_shows_error(hass):
+    entry = _options_entry(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with _patch_ocp(OcpAuthError("bad")):
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_OCP_USERNAME: "me@example.com", CONF_OCP_PASSWORD: "x"}
+        )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_auth"}
+    assert entry.options == {}
+
+
+async def test_options_connection_error_shows_error(hass):
+    entry = _options_entry(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with _patch_ocp(OcpError("down")):
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_OCP_USERNAME: "me@example.com", CONF_OCP_PASSWORD: "x"}
+        )
+    assert result["errors"] == {"base": "cannot_connect"}
+
+
+async def test_options_empty_password_keeps_saved_one(hass):
+    entry = _options_entry(
+        hass, {CONF_OCP_USERNAME: "me@example.com", CONF_OCP_PASSWORD: "old", CONF_OCP_COUNTRY: "BR"}
+    )
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with _patch_ocp() as cls:
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {CONF_OCP_USERNAME: "me@example.com", CONF_OCP_COUNTRY: "BR"}
+        )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_OCP_PASSWORD] == "old"
+    assert cls.call_args.args[2] == "old"
+
+
+async def test_options_empty_email_turns_it_off(hass):
+    entry = _options_entry(
+        hass, {CONF_OCP_USERNAME: "me@example.com", CONF_OCP_PASSWORD: "old"}
+    )
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    with _patch_ocp() as cls:
+        result = await hass.config_entries.options.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {}
+    cls.assert_not_called()

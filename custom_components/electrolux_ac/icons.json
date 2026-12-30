@@ -55,6 +55,19 @@
           "on": "mdi:cloud-alert-outline"
         }
       }
+    },
+    "select": {
+      "air_direction": {
+        "default": "mdi:arrow-oscillating",
+        "state": {
+          "fixed_1": "mdi:arrow-oscillating-off",
+          "fixed_2": "mdi:arrow-oscillating-off",
+          "fixed_3": "mdi:arrow-oscillating-off",
+          "fixed_4": "mdi:arrow-oscillating-off",
+          "fixed_5": "mdi:arrow-oscillating-off",
+          "fixed_6": "mdi:arrow-oscillating-off"
+        }
+      }
     }
   }
 }

@@ -519,3 +519,100 @@ async def test_poll_does_not_revert_commanded_value(hass):
     coord.data = await coord._async_update_data()  # cloud still returns old state
     assert coord.data[aid].reported["targetTemperatureC"] == frozen + 2
     await coord.async_shutdown()
+
+
+# --- Electrolux app backend (OCP) --------------------------------------------
+
+from homeassistant.helpers import issue_registry as ir
+
+from custom_components.electrolux_ac.ocp import OcpAuthError, OcpError
+
+_AID = "999011524_00:94700001-443E070ABC12"
+
+
+async def _coord_with_ocp(hass, client=None):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    ocp = MagicMock()
+    ocp.async_send_command = AsyncMock()
+    coord = ElectroluxCoordinator(hass, entry, client or _mock_client(), ocp)
+    coord.data = await coord._async_update_data()
+    return coord, ocp
+
+
+async def test_app_commands_sent_in_order_with_optimistic_state(hass):
+    coord, ocp = await _coord_with_ocp(hass)
+    await coord.async_send_app_commands(
+        _AID,
+        [{"flapOscillate": "OFF"}, {"flapPosition": "4"}],
+        {"flapOscillate": "OFF", "flapPosition": 4},
+    )
+    assert [c.args for c in ocp.async_send_command.await_args_list] == [
+        (_AID, {"flapOscillate": "OFF"}),
+        (_AID, {"flapPosition": "4"}),
+    ]
+    assert coord.data[_AID].reported["flapPosition"] == 4
+    assert coord.data[_AID].reported["flapOscillate"] == "OFF"
+    await coord.async_shutdown()
+
+
+async def test_app_commands_without_login_ask_for_it(hass):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    coord = ElectroluxCoordinator(hass, entry, _mock_client())
+    coord.data = await coord._async_update_data()
+    with pytest.raises(HomeAssistantError) as err:
+        await coord.async_send_app_commands(_AID, [{"flapPosition": "1"}], {})
+    assert err.value.translation_key == "ocp_required"
+
+
+async def test_app_login_rejected_raises_repair_issue(hass):
+    coord, ocp = await _coord_with_ocp(hass)
+    ocp.async_send_command = AsyncMock(side_effect=OcpAuthError("bad login"))
+    with pytest.raises(HomeAssistantError) as err:
+        await coord.async_send_app_commands(_AID, [{"flapPosition": "1"}], {})
+    assert err.value.translation_key == "ocp_auth_failed"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "ocp_auth_failed")
+    # A later success clears the issue.
+    ocp.async_send_command = AsyncMock()
+    await coord.async_send_app_commands(_AID, [{"flapPosition": "1"}], {"flapPosition": 1})
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "ocp_auth_failed") is None
+    await coord.async_shutdown()
+
+
+async def test_developer_api_5xx_falls_back_to_app_api(hass):
+    client = _mock_client()
+    coord, ocp = await _coord_with_ocp(hass, client)
+    client.async_send_command = AsyncMock(
+        side_effect=ElectroluxApiError("API error 500", status=500)
+    )
+    await coord.async_send_command(_AID, {"mode": "AUTO"})
+    ocp.async_send_command.assert_awaited_once_with(_AID, {"mode": "AUTO"})
+    assert coord.data[_AID].reported["mode"] == "AUTO"
+    await coord.async_shutdown()
+
+
+async def test_developer_api_5xx_raises_when_app_api_fails_too(hass):
+    client = _mock_client()
+    coord, ocp = await _coord_with_ocp(hass, client)
+    client.async_send_command = AsyncMock(
+        side_effect=ElectroluxApiError("API error 502", status=502)
+    )
+    ocp.async_send_command = AsyncMock(side_effect=OcpError("down", 503))
+    with pytest.raises(HomeAssistantError, match="502"):
+        await coord.async_send_command(_AID, {"mode": "AUTO"})
+    await hass.async_block_till_done()
+    await coord.async_shutdown()
+
+
+async def test_developer_api_4xx_does_not_fall_back(hass):
+    client = _mock_client()
+    coord, ocp = await _coord_with_ocp(hass, client)
+    client.async_send_command = AsyncMock(
+        side_effect=ElectroluxApiError("API error 403", status=403)
+    )
+    with pytest.raises(HomeAssistantError):
+        await coord.async_send_command(_AID, {"mode": "AUTO"})
+    ocp.async_send_command.assert_not_awaited()
+    await hass.async_block_till_done()
+    await coord.async_shutdown()

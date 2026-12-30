@@ -102,6 +102,21 @@
           "position_5": "Posição 5",
           "position_6": "Posição 6"
         }
+      },
+      "air_direction": {
+        "name": "Direção do ar",
+        "state": {
+          "fixed_1": "Fixa · posição 1",
+          "fixed_2": "Fixa · posição 2",
+          "fixed_3": "Fixa · posição 3",
+          "fixed_4": "Fixa · posição 4",
+          "fixed_5": "Fixa · posição 5",
+          "fixed_6": "Fixa · posição 6",
+          "swing_wide": "Oscilar · amplo",
+          "swing_up": "Oscilar · cima",
+          "swing_middle": "Oscilar · meio",
+          "swing_down": "Oscilar · baixo"
+        }
       }
     },
     "number": {
@@ -149,11 +164,45 @@
     "cloud_stale": {
       "title": "{name}: a nuvem da Electrolux parou de receber atualizações",
       "description": "A nuvem da Electrolux não está mais recebendo o estado de **{name}**. O aparelho ainda aceita alguns comandos, mas o estado mostrado no Home Assistant (e no app oficial) está congelado, e comandos iguais a esse valor congelado são descartados pela nuvem.\n\nÉ um problema conhecido do aparelho com a nuvem que só se resolve reiniciando: desligue o ar-condicionado no disjuntor ou na tomada por cerca de 1 minuto e ligue de novo. Este aviso some sozinho quando o aparelho voltar a informar o estado."
+    },
+    "ocp_auth_failed": {
+      "title": "Login da conta Electrolux recusado",
+      "description": "A API do app Electrolux recusou o e-mail ou a senha salvos nas opções da integração. A posição da aleta não pode ser alterada até corrigir: abra **Configurações → Dispositivos e serviços → Electrolux AC → Configurar** e informe o login de novo."
     }
   },
   "exceptions": {
     "cloud_stale_command": {
       "message": "A nuvem da Electrolux está com o estado de {name} congelado e não repassou este comando. Reinicie o ar-condicionado (disjuntor ou tomada, ~1 minuto) para normalizar."
+    },
+    "ocp_required": {
+      "message": "Para mudar a direção do ar, informe o login da conta Electrolux em Configurar (opções da integração)."
+    },
+    "ocp_auth_failed": {
+      "message": "A API do app Electrolux recusou o login salvo. Atualize o e-mail e a senha em Configurar."
+    },
+    "ocp_command_failed": {
+      "message": "A API do app Electrolux não aceitou o comando: {error}"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Conta Electrolux (app)",
+        "description": "Opcional. Com o login do app Electrolux, a integração consegue o que a API de desenvolvedor não deixa neste aparelho: escolher a posição da aleta e a faixa de oscilação, igual ao app. Os comandos vão pela API do app, com a sua conta. Deixe o e-mail vazio para desativar.",
+        "data": {
+          "ocp_username": "E-mail da conta Electrolux",
+          "ocp_password": "Senha",
+          "ocp_country": "País (código de 2 letras)"
+        },
+        "data_description": {
+          "ocp_password": "Deixe em branco para manter a senha já salva.",
+          "ocp_country": "Ex.: BR. Define o servidor regional da conta."
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "E-mail ou senha incorretos.",
+      "cannot_connect": "Falha ao conectar à API do app Electrolux."
     }
   }
 }

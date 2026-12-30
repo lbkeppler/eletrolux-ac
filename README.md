@@ -16,6 +16,8 @@ real-time updates over SSE.
 - Sensors: ambient temperature, filter state, Wi-Fi signal.
 - Switches: sleep mode, clean air, panel lock, scheduler, display light.
 - Connectivity binary sensor.
+- **Air direction (beta, optional account login)**: fixed vane position 1–6 or
+  swing wide/up/middle/down, like the ONE app. See *Electrolux account login*.
 - Real-time push via the Electrolux livestream (SSE) with a 5-minute
   reconciliation poll.
 
@@ -36,6 +38,28 @@ An Electrolux developer API key and JWT tokens. Get them at
 4. Settings → Devices & Services → **Add Integration** → **Electrolux AC**.
 5. Paste your API key, access token, and refresh token.
 
+## Electrolux account login (optional, beta)
+
+On some appliances (e.g. YI09F) the Developer API cannot move the vane:
+`flapPosition` is declared a number but the appliance only takes it as text,
+so every write fails (500 / 406 "Type mismatch"). The ONE app uses a different
+backend, logged in with your Electrolux account, and sends
+`{"flapOscillate": "OFF"}` then `{"flapPosition": "4"}`.
+
+In **Settings → Devices & services → Electrolux AC → Configure**, enter the
+e-mail and password of your Electrolux app account (and the 2-letter country).
+The integration then:
+
+- exposes **Air direction** (`select.*_air_direction`) and makes
+  **Flap position** writable, both sent through the app backend;
+- retries a command through the app backend when the Developer API fails
+  with a 5xx;
+- includes the app backend's view of each appliance in *Download diagnostics*.
+
+The password is stored in Home Assistant's config entry (like any integration
+login). This backend is not a public API and may change without notice. Leave
+the e-mail empty to turn it off.
+
 ## Notes
 
 - Free tier limits: 10 req/s, 5000 req/day, one SSE channel. The integration
@@ -53,6 +77,13 @@ An Electrolux developer API key and JWT tokens. Get them at
   automatically, and the server's answer is included in the log line.
 
 ## Changelog
+
+### 0.2.0b1 (beta)
+- Optional Electrolux account login (options flow) for the ONE app backend.
+- New *Air direction* select (fixed 1–6, swing wide/up/middle/down); *Flap
+  position* writes go through the app backend with the value as text.
+- Developer API 5xx on a command → one retry through the app backend.
+- Diagnostics download, with the app backend's state for comparison.
 
 ### 0.1.4
 - Detects when the Electrolux cloud stops receiving updates from the
