@@ -14,7 +14,6 @@ def test_en_translations_cover_keys():
     assert data["config"]["error"]["cannot_connect"]
     assert data["config"]["abort"]["already_configured"]
     assert data["config"]["abort"]["reauth_successful"]
-    assert data["config"]["abort"]["wrong_account"]
     # entities
     ent = data["entity"]
     assert ent["sensor"]["ambient_temperature"]["name"]
@@ -22,6 +21,23 @@ def test_en_translations_cover_keys():
     assert ent["switch"]["sleep_mode"]["name"]
     assert ent["switch"]["display_light"]["name"]
     assert ent["binary_sensor"]["connectivity"]["name"]
+
+
+def test_both_languages_cover_the_same_config_and_exception_keys():
+    langs = {
+        lang: json.loads((BASE / "translations" / f"{lang}.json").read_text(encoding="utf-8"))
+        for lang in ("en", "pt-BR")
+    }
+    for section in ("config", "exceptions"):
+        assert json.dumps(_keys(langs["en"][section])) == json.dumps(_keys(langs["pt-BR"][section]))
+    assert set(langs["en"]["config"]["step"]["user"]["data"]) == {"username", "password", "country"}
+    assert "options" not in langs["en"]
+
+
+def _keys(node):
+    if isinstance(node, dict):
+        return {k: _keys(v) for k, v in sorted(node.items())}
+    return None
 
 
 def test_ptbr_translations_valid_json():

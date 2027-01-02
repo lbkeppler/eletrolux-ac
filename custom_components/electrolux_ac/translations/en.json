@@ -3,31 +3,37 @@
     "step": {
       "user": {
         "title": "Electrolux AC",
-        "description": "Enter the API key and JWT tokens from the Electrolux developer portal (developer.electrolux.one).",
+        "description": "Sign in with the e-mail and password of your Electrolux app account. The integration uses the same API as the app.",
         "data": {
-          "api_key": "API key",
-          "access_token": "Access token (JWT)",
-          "refresh_token": "Refresh token"
+          "username": "Electrolux account e-mail",
+          "password": "Password",
+          "country": "Country (2-letter code)"
+        },
+        "data_description": {
+          "country": "E.g. BR. Selects the account's regional server."
         }
       },
       "reauth_confirm": {
         "title": "Re-authenticate Electrolux AC",
-        "description": "Your tokens expired. Paste fresh tokens from the developer portal.",
+        "description": "Electrolux rejected the saved login (or the integration was updated and needs the app login). Enter the e-mail and password of your Electrolux app account.",
         "data": {
-          "api_key": "API key",
-          "access_token": "Access token (JWT)",
-          "refresh_token": "Refresh token"
+          "username": "Electrolux account e-mail",
+          "password": "Password",
+          "country": "Country (2-letter code)"
+        },
+        "data_description": {
+          "password": "Leave empty to keep the saved password.",
+          "country": "E.g. BR. Selects the account's regional server."
         }
       }
     },
     "error": {
-      "invalid_auth": "Invalid credentials. Check your API key and tokens.",
-      "cannot_connect": "Failed to connect to the Electrolux API."
+      "invalid_auth": "Wrong e-mail or password.",
+      "cannot_connect": "Could not connect to the Electrolux app API."
     },
     "abort": {
       "already_configured": "This Electrolux account is already configured.",
-      "reauth_successful": "Re-authentication was successful.",
-      "wrong_account": "The tokens belong to a different Electrolux account."
+      "reauth_successful": "Re-authentication was successful."
     }
   },
   "entity": {
@@ -164,45 +170,20 @@
     "cloud_stale": {
       "title": "{name}: Electrolux cloud stopped receiving updates",
       "description": "The Electrolux cloud is no longer receiving the state of **{name}**. The appliance still accepts some commands, but the state shown in Home Assistant (and in the official app) is frozen, and commands equal to that frozen value are dropped by the cloud.\n\nThis is a known appliance/cloud issue that only a restart fixes: switch the air conditioner off at the breaker or the plug for about one minute, then on again. This warning clears by itself once the appliance reports again."
-    },
-    "ocp_auth_failed": {
-      "title": "Electrolux account login rejected",
-      "description": "The Electrolux app API rejected the e-mail or password saved in the integration options. The vane position cannot be changed until this is fixed: open **Settings → Devices & services → Electrolux AC → Configure** and enter the login again."
     }
   },
   "exceptions": {
     "cloud_stale_command": {
       "message": "The Electrolux cloud has a frozen state for {name} and did not forward this command. Power-cycle the air conditioner (breaker or plug, ~1 minute) to restore it."
     },
-    "ocp_required": {
-      "message": "To change the air direction, enter the Electrolux account login under Configure (integration options)."
-    },
     "ocp_auth_failed": {
-      "message": "The Electrolux app API rejected the saved login. Update the e-mail and password under Configure."
+      "message": "Electrolux rejected the saved login. Re-authenticate the integration with the app e-mail and password."
     },
     "ocp_command_failed": {
-      "message": "The Electrolux app API did not accept the command: {error}"
-    }
-  },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Electrolux account (app)",
-        "description": "Optional. With the Electrolux app login, the integration can do what the Developer API does not allow on this appliance: set the vane position and swing range, like the app. These commands go through the app's API with your account. Leave the e-mail empty to turn it off.",
-        "data": {
-          "ocp_username": "Electrolux account e-mail",
-          "ocp_password": "Password",
-          "ocp_country": "Country (2-letter code)"
-        },
-        "data_description": {
-          "ocp_password": "Leave empty to keep the saved password.",
-          "ocp_country": "E.g. BR. Selects the account's regional server."
-        }
-      }
+      "message": "The Electrolux app API failed to send the command: {error}"
     },
-    "error": {
-      "invalid_auth": "Wrong e-mail or password.",
-      "cannot_connect": "Failed to connect to the Electrolux app API."
+    "command_rejected": {
+      "message": "The appliance rejected the command: {error}"
     }
   }
 }

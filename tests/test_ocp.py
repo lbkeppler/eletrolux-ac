@@ -151,3 +151,129 @@ async def test_command_error_raises(aioclient_mock, session):
         await client.async_send_command(AID, {"flapPosition": "9"})
     assert err.value.status == 406
     assert not isinstance(err.value, OcpAuthError)
+
+
+# ----- v0.3.0: the app backend is the only backend ----------------------------
+
+from unittest.mock import patch
+
+from aiohttp import web
+
+from custom_components.electrolux_ac.ocp import (
+    OcpCommandError,
+    OcpStreamClosed,
+    parse_ws_message,
+)
+
+
+def _no_sleep():
+    async def _sleep(*_a, **_k):
+        return None
+
+    return patch("custom_components.electrolux_ac.ocp.asyncio.sleep", _sleep)
+
+
+async def test_invalid_command_is_a_command_error(aioclient_mock, session):
+    _mock_login(aioclient_mock)
+    aioclient_mock.put(
+        f"{REGIONAL}/appliance/api/v2/appliances/{AID_Q}/command",
+        status=400,
+        json={"error": "ocp_000300", "message": "Error while encoding command"},
+    )
+    client = ElectroluxOcpClient(session, "me@example.com", "pw", "BR")
+    with pytest.raises(OcpCommandError):
+        await client.async_send_command(AID, {"doesNotExist": "X"})
+    # not retried
+    assert len(_calls(aioclient_mock, "/command")) == 1
+
+
+async def test_5xx_is_retried(aioclient_mock, session):
+    _mock_login(aioclient_mock)
+    aioclient_mock.get(f"{REGIONAL}/appliance/api/v2/appliances", status=502, text="bad gateway")
+    client = ElectroluxOcpClient(session, "me@example.com", "pw", "BR")
+    with _no_sleep(), pytest.raises(OcpError) as err:
+        await client.async_get_appliances()
+    assert err.value.status == 502
+    assert len(_calls(aioclient_mock, "/appliance/api/v2/appliances")) == 3
+
+
+async def test_capabilities_and_info(aioclient_mock, session):
+    _mock_login(aioclient_mock)
+    aioclient_mock.get(
+        f"{REGIONAL}/appliance/api/v2/appliances/{AID_Q}/capabilities",
+        json={"mode": {"access": "readwrite"}},
+    )
+    aioclient_mock.post(
+        f"{REGIONAL}/appliance/api/v2/appliances/info",
+        json=[{"pnc": "999", "model": "OTHER"}, {"pnc": "910280687", "model": "YI09F"}],
+    )
+    client = ElectroluxOcpClient(session, "me@example.com", "pw", "BR")
+    assert await client.async_get_capabilities(AID) == {"mode": {"access": "readwrite"}}
+    info = await client.async_get_info([AID, "999_00:1"])
+    # matched by pnc, not by position
+    assert info[AID]["model"] == "YI09F"
+    assert info["999_00:1"]["model"] == "OTHER"
+    assert _calls(aioclient_mock, "/info")[0][2] == {"applianceIds": [AID, "999_00:1"]}
+    assert client.account_id is None  # the mocked token is not a JWT
+
+
+def test_parse_ws_message():
+    msg = json.dumps({
+        "ConnectionId": "x",
+        "Api": "STREAM",
+        "Version": "2.0",
+        "Payload": {"Appliances": [{
+            "ApplianceId": AID,
+            "Metrics": [
+                {"Name": "ambientTemperatureC", "Value": 22.0, "Timestamp": "t"},
+                {"Name": "mode", "Value": "COOL", "Timestamp": "t"},
+            ],
+        }]},
+    })
+    assert parse_ws_message(msg) == [
+        {"applianceId": AID, "property": "ambientTemperatureC", "value": 22.0},
+        {"applianceId": AID, "property": "mode", "value": "COOL"},
+    ]
+    assert parse_ws_message("not json") == []
+    assert parse_ws_message(json.dumps({"Payload": None})) == []
+
+
+async def test_websocket_stream(aioclient_mock, session, socket_enabled):
+    """Real WebSocket round trip against a local server."""
+    import aiohttp
+
+    seen_headers = {}
+
+    async def handler(request):
+        seen_headers.update(request.headers)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_str(json.dumps({"Payload": {"Appliances": [{
+            "ApplianceId": AID, "Metrics": [{"Name": "mode", "Value": "DRY"}],
+        }]}}))
+        await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        async with aiohttp.ClientSession() as real:
+            client = ElectroluxOcpClient(real, "me@example.com", "pw", "BR")
+            client._access_token = "user"
+            client._expires_at = 1e18
+            client._ws_url = f"ws://127.0.0.1:{port}/"
+            events = []
+            with pytest.raises(OcpStreamClosed):
+                async for event in client.async_iter_events([AID]):
+                    events.append(event)
+    finally:
+        await runner.cleanup()
+    assert events == [{"applianceId": AID, "property": "mode", "value": "DRY"}]
+    assert seen_headers["Authorization"] == "Bearer user"
+    assert json.loads(seen_headers["appliances"]) == [{"applianceId": AID}]
+    assert seen_headers["version"] == "2"

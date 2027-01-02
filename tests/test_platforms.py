@@ -44,7 +44,6 @@ def _coord_for(prefix):
     coord = MagicMock()
     coord.data = {data.appliance_id: data}
     coord.last_update_success = True
-    coord.ocp = None  # no Electrolux account login configured
     return coord, data.appliance_id
 
 
@@ -239,18 +238,8 @@ def test_yi09f_select_flap_position_seven_options():
     assert sel.current_option == "position_0"
 
 
-async def test_yi09f_select_set_sends_int_for_numeric_cap():
+async def test_yi09f_flap_position_is_sent_as_text():
     coord, aid = _real_coord()
-    coord.async_send_command = _AsyncRecorder()
-    sel = build_selects(coord, aid)[0]
-    await sel.async_select_option("position_3")
-    # flapPosition is type=number -> send the int index
-    assert coord.async_send_command.calls == [(aid, {"flapPosition": 3})]
-
-
-async def test_yi09f_flap_position_goes_through_app_api_when_logged_in():
-    coord, aid = _real_coord()
-    coord.ocp = object()
     coord.async_send_command = _AsyncRecorder()
     coord.async_send_app_commands = _AppRecorder()
     sel = build_selects(coord, aid)[0]

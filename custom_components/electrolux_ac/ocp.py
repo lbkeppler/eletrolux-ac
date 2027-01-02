@@ -1,22 +1,30 @@
 """Client for the Electrolux ONE app backend ("OCP").
 
-Why this exists: the public Developer API cannot move the vane on some
-appliances (e.g. the YI09F). ``flapPosition`` is declared ``type: number`` but
-the appliance only takes the value as a *string*, so every write fails there
-(500 for an int, 406 "Type mismatch" for a string). The ONE app talks to a
-different backend with the user's own account and sends
-``{"flapOscillate": "OFF"}`` then ``{"flapPosition": "4"}``. This client does
-the same, and the integration uses it only for what the Developer API cannot do
-(plus as a fallback when the Developer API fails with a 5xx).
+Since v0.3.0 this is the integration's only backend. The public Developer API
+kept failing (sporadic 500/502/504, a flaky ``/info``, an SSE channel that
+dropped right after connecting, single-use refresh tokens) and could not even
+move the vane on some appliances (e.g. the YI09F, which only takes
+``flapPosition`` as *text*). The ONE app talks to this backend with the
+user's own account, and everything here is what the app does:
+
+* ``GET  /appliance/api/v2/appliances`` — every appliance *with* its reported
+  state (one call per poll for all appliances);
+* ``GET  /appliance/api/v2/appliances/{id}/capabilities``;
+* ``POST /appliance/api/v2/appliances/info`` — brand/model/device type;
+* ``PUT  /appliance/api/v2/appliances/{id}/command``;
+* a WebSocket (``webSocketRegionalBaseUrl``) that pushes property changes.
 
 Login, as the app does it (same flow as the MIT ``pyelectroluxocp`` library):
 
 1. ``client_credentials`` token with the app's public client id/secret;
 2. identity providers for the account's country -> Gigya domain/API key and
-   the regional OCP base URL;
+   the regional OCP base URLs (HTTP and WebSocket);
 3. Gigya ``socialize.getIDs`` -> ``accounts.login`` -> ``accounts.getJWT``
    (signed with the session secret);
 4. exchange the Gigya id token for an OCP access/refresh token pair.
+
+The account password is kept, so a dead refresh token just means a new login:
+the user is only asked again if the password itself is rejected.
 """
 from __future__ import annotations
 
@@ -28,6 +36,7 @@ import json
 import logging
 import random
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import quote, urlparse
 
@@ -49,12 +58,19 @@ _GIGYA_SDK = "Android_6.2.1"
 _TOKEN_PATH = "/one-account-authorization/api/v1/token"
 _PROVIDERS_PATH = "/one-account-user/api/v1/identity-providers"
 _APPLIANCES_PATH = "/appliance/api/v2/appliances"
+_INFO_PATH = "/appliance/api/v2/appliances/info"
 _GRANT_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 
 # Gigya: wrong e-mail or password.
 _GIGYA_INVALID_LOGIN = 403042
 TOKEN_REFRESH_MARGIN = 120
 _TIMEOUT = ClientTimeout(total=30)
+# Attempts per REST call (1 + retries on transient 5xx/429/timeouts).
+REQUEST_ATTEMPTS = 3
+COMMAND_ATTEMPTS = 2
+_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+# No message for this long -> the socket is half-open: reconnect.
+WS_IDLE_TIMEOUT = 15 * 60
 
 
 class OcpError(Exception):
@@ -67,6 +83,14 @@ class OcpError(Exception):
 
 class OcpAuthError(OcpError):
     """The account e-mail/password were rejected."""
+
+
+class OcpCommandError(OcpError):
+    """The backend refused a command (HTTP 400/406, e.g. a bad value)."""
+
+
+class OcpStreamClosed(OcpError):
+    """The WebSocket was closed by the server."""
 
 
 def _enc(value: str) -> str:
@@ -109,6 +133,7 @@ class ElectroluxOcpClient:
         self._password = password
         self._country = country.upper()
         self._base_url = OCP_BASE_URL
+        self._ws_url: str | None = None
         self._access_token: str | None = None
         self._token_type = "Bearer"
         self._refresh_token: str | None = None
@@ -215,6 +240,7 @@ class ElectroluxOcpClient:
         domain = provider["domain"]
         gigya_key = provider["apiKey"]
         self._base_url = provider.get("httpRegionalBaseUrl") or OCP_BASE_URL
+        self._ws_url = provider.get("webSocketRegionalBaseUrl")
 
         # 3. Gigya login
         common = {
@@ -301,32 +327,180 @@ class ElectroluxOcpClient:
                     await self.async_login()
             return f"{self._token_type} {self._access_token}"
 
-    async def _request(self, method: str, path: str, json_body: Any = None) -> Any:
+    @property
+    def account_id(self) -> str | None:
+        """The account's ``sub`` claim (stable per Electrolux account)."""
+        if not self._access_token:
+            return None
+        try:
+            return str(_jwt_claims(self._access_token)["sub"])
+        except (IndexError, KeyError, ValueError):
+            return None
+
+    async def _request_once(self, method: str, path: str, json_body: Any) -> Any:
         auth = await self._async_ensure_token()
         url = self._base_url + path
-        headers = self._api_headers(auth)
-        status, body = await self._json(method, url, headers=headers, json_body=json_body)
+        status, body = await self._json(
+            method, url, headers=self._api_headers(auth), json_body=json_body
+        )
         if status == 401:
             auth = await self._async_ensure_token(force=True)
-            headers = self._api_headers(auth)
             status, body = await self._json(
-                method, url, headers=headers, json_body=json_body
+                method, url, headers=self._api_headers(auth), json_body=json_body
             )
         if status >= 300:
             hint = json.dumps(body)[:200] if body is not None else ""
-            raise OcpError(f"{method} {path} failed ({status}) {hint}".strip(), status)
+            message = f"{method} {path} failed ({status}) {hint}".strip()
+            if status in (400, 406) and method == "PUT":
+                raise OcpCommandError(message, status)
+            raise OcpError(message, status)
         return body
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        json_body: Any = None,
+        *,
+        attempts: int = REQUEST_ATTEMPTS,
+    ) -> Any:
+        """One API call, retrying transient 5xx/429/timeouts with backoff."""
+        for attempt in range(attempts):
+            try:
+                return await self._request_once(method, path, json_body)
+            except (OcpAuthError, OcpCommandError):
+                raise
+            except OcpError as err:
+                if not _is_retryable(err) or attempt == attempts - 1:
+                    raise
+                delay = min(2**attempt, 8)
+                _LOGGER.debug(
+                    "%s %s failed (%s); retry %d/%d in %ss",
+                    method, path, err, attempt + 1, attempts - 1, delay,
+                )
+                await asyncio.sleep(delay)
+        raise OcpError(f"{method} {path} failed")  # pragma: no cover
 
     # ----- API ----------------------------------------------------------
 
     async def async_get_appliances(self) -> list[dict[str, Any]]:
+        """Every appliance of the account, each with ``properties.reported``."""
         return await self._request("GET", _APPLIANCES_PATH)
 
     async def async_get_state(self, appliance_id: str) -> dict[str, Any]:
         return await self._request("GET", f"{_APPLIANCES_PATH}/{quote(appliance_id, safe='')}")
 
+    async def async_get_capabilities(self, appliance_id: str) -> dict[str, Any]:
+        return await self._request(
+            "GET", f"{_APPLIANCES_PATH}/{quote(appliance_id, safe='')}/capabilities"
+        )
+
+    async def async_get_info(self, appliance_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Brand/model/device type per appliance id.
+
+        The answer is a list *without* the appliance id, in request order;
+        the ``pnc`` (the id's prefix) is used to match when it is present.
+        """
+        items = await self._request("POST", _INFO_PATH, {"applianceIds": appliance_ids})
+        result: dict[str, dict[str, Any]] = {}
+        if not isinstance(items, list):
+            return result
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            pnc = str(item.get("pnc") or "")
+            aid = next(
+                (a for a in appliance_ids if pnc and a.split("_")[0] == pnc), None
+            )
+            if aid is None and index < len(appliance_ids):
+                aid = appliance_ids[index]
+            if aid is not None:
+                result[aid] = item
+        return result
+
     async def async_send_command(self, appliance_id: str, command: dict[str, Any]) -> None:
+        """Send one command (property writes are absolute, so a retry is safe)."""
         _LOGGER.debug("OCP command to %s: %s", appliance_id, command)
         await self._request(
-            "PUT", f"{_APPLIANCES_PATH}/{quote(appliance_id, safe='')}/command", command
+            "PUT",
+            f"{_APPLIANCES_PATH}/{quote(appliance_id, safe='')}/command",
+            command,
+            attempts=COMMAND_ATTEMPTS,
         )
+
+    async def async_iter_events(
+        self, appliance_ids: list[str]
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Yield ``{"applianceId", "property", "value"}`` pushed over the WebSocket.
+
+        The server sends
+        ``{"Payload": {"Appliances": [{"ApplianceId": ..., "Metrics":
+        [{"Name": "ambientTemperatureC", "Value": 22.0, ...}]}]}}``.
+        Raises OcpStreamClosed when the server closes the socket.
+        """
+        auth = await self._async_ensure_token()
+        if not self._ws_url:
+            raise OcpError("No WebSocket URL for this account's region")
+        headers = {
+            **self._api_headers(auth),
+            "appliances": json.dumps([{"applianceId": a} for a in appliance_ids]),
+            "version": "2",
+        }
+        headers.pop("Accept", None)
+        try:
+            async with self._session.ws_connect(
+                self._ws_url, headers=headers, heartbeat=30, timeout=aiohttp.ClientWSTimeout(ws_close=10)
+            ) as ws:
+                while True:
+                    try:
+                        msg = await ws.receive(timeout=WS_IDLE_TIMEOUT)
+                    except TimeoutError as err:
+                        raise OcpError("WebSocket idle for too long") from err
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        for event in parse_ws_message(msg.data):
+                            yield event
+                    elif msg.type in (
+                        aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSING,
+                        aiohttp.WSMsgType.CLOSED,
+                    ):
+                        raise OcpStreamClosed("WebSocket closed by server")
+                    elif msg.type == aiohttp.WSMsgType.ERROR:
+                        raise OcpError(f"WebSocket error: {ws.exception()}")
+        except aiohttp.WSServerHandshakeError as err:
+            if err.status == 401:
+                # Token died between ensure and connect: force a fresh one.
+                await self._async_ensure_token(force=True)
+            raise OcpError(f"WebSocket connect failed ({err.status})", err.status) from err
+        except ClientError as err:
+            raise OcpError(f"WebSocket connection error: {err}") from err
+
+
+def parse_ws_message(text: str) -> list[dict[str, Any]]:
+    """Turn one WebSocket message into ``{"applianceId", "property", "value"}``."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        _LOGGER.debug("Bad WebSocket payload: %s", text[:200])
+        return []
+    payload = data.get("Payload") if isinstance(data, dict) else None
+    appliances = payload.get("Appliances") if isinstance(payload, dict) else None
+    events: list[dict[str, Any]] = []
+    for appliance in appliances or []:
+        aid = appliance.get("ApplianceId")
+        for metric in appliance.get("Metrics") or []:
+            name = metric.get("Name")
+            if aid and name:
+                events.append(
+                    {"applianceId": aid, "property": name, "value": metric.get("Value")}
+                )
+    return events
+
+
+def _is_retryable(err: OcpError) -> bool:
+    if isinstance(err, (OcpAuthError, OcpCommandError)):
+        return False
+    if err.status in _RETRYABLE_STATUSES:
+        return True
+    message = str(err)
+    return message.startswith(("Timeout", "Connection error"))

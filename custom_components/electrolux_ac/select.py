@@ -14,11 +14,10 @@ Two representation quirks are handled per entity:
   option index, and the write path sends the int index for numeric-typed caps
   (the raw token otherwise).
 
-Moving the vane: the Developer API rejects every ``flapPosition`` write on the
-YI09F (500 for an int, 406 for a string). When the Electrolux account login is
-set in the options, writes go through the app backend instead, as the ONE app
-does: the value as a string (``"4"``). The extra "Air direction" select mirrors
-the app's control — fixed 1..6, or swing wide/up/middle/down.
+Moving the vane: the YI09F only takes ``flapPosition`` as *text*, so writes
+send the value as a string (``"4"``), as the ONE app does. The extra
+"Air direction" select mirrors the app's control — fixed 1..6, or swing
+wide/up/middle/down.
 """
 from __future__ import annotations
 
@@ -139,9 +138,8 @@ class ElectroluxSelect(ElectroluxEntity, SelectEntity):
             value = index if index is not None else token
         else:
             value = token
-        if self._prop == PROP_FLAP_POSITION and self.coordinator.ocp is not None:
-            # The app sends the vane position as text; the Developer API
-            # cannot (see the module docstring).
+        if self._prop == PROP_FLAP_POSITION:
+            # The app sends the vane position as text (see the module docstring).
             await self.coordinator.async_send_app_commands(
                 self._appliance_id, [{self._prop: str(value)}], {self._prop: value}
             )
@@ -156,7 +154,7 @@ class ElectroluxAirDirection(ElectroluxEntity, SelectEntity):
 
     Options: ``fixed_1``..``fixed_6`` (oscillate OFF + position N) and
     ``swing_wide``/``swing_up``/``swing_middle``/``swing_down`` (oscillate ON
-    + position 0/1/2/3). Needs the Electrolux account login (options).
+    + position 0/1/2/3).
     """
 
     _attr_translation_key = "air_direction"

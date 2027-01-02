@@ -18,7 +18,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .api import ElectroluxCommandError
 from .capabilities import SWING_KEYS
 from .const import (
     FAN_DISPLAY,
@@ -37,6 +36,7 @@ from .const import (
 )
 from .entity import ElectroluxEntity
 from .models import ElectroluxConfigEntry
+from .ocp import OcpCommandError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -266,7 +266,7 @@ class ElectroluxClimate(ElectroluxEntity, ClimateEntity):
         try:
             await self.coordinator.async_send_command(self._appliance_id, command)
         except HomeAssistantError as err:
-            if not isinstance(err.__cause__, ElectroluxCommandError):
+            if not isinstance(err.__cause__, OcpCommandError):
                 raise
             minimal = {
                 k: v

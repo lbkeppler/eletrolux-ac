@@ -1,4 +1,4 @@
-"""Coordinator and pure helpers for Electrolux AC."""
+"""Coordinator and pure helpers for Electrolux AC (app backend, see ocp.py)."""
 from __future__ import annotations
 
 import asyncio
@@ -15,35 +15,43 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import (
-    ElectroluxApiClient,
-    ElectroluxApiError,
-    ElectroluxAuthError,
-    ElectroluxCommandError,
-    ElectroluxStreamClosed,
-)
 from .const import (
     CLOUD_CONFIRM_SECONDS,
     CLOUD_NO_UPDATE_SECONDS,
     CONNECTION_CONNECTED,
     DOMAIN,
     POLL_INTERVAL_MINUTES,
-    SSE_HEALTHY_SECONDS,
-    SSE_RECONNECT_MAX_SECONDS,
-    SSE_RECONNECT_SECONDS,
-    SSE_WARNING_INTERVAL,
+    STREAM_HEALTHY_SECONDS,
+    STREAM_RECONNECT_MAX_SECONDS,
+    STREAM_RECONNECT_SECONDS,
+    STREAM_WARNING_INTERVAL,
 )
 from .models import ApplianceData, ElectroluxConfigEntry
-from .ocp import ElectroluxOcpClient, OcpAuthError, OcpError
-from .sync import REASON_COMMAND_DROPPED, CloudSyncTracker
+from .ocp import (
+    ElectroluxOcpClient,
+    OcpAuthError,
+    OcpCommandError,
+    OcpError,
+    OcpStreamClosed,
+)
+from .sync import CloudSyncTracker
 
 _LOGGER = logging.getLogger(__name__)
+
+# Appliance types (list ``modelName`` / reported ``applianceInfo``) of ACs.
+_AC_TYPES = frozenset({"AC", "CA"})
 
 
 def parse_appliance(
     appliance: dict[str, Any], info: dict[str, Any], state: dict[str, Any]
 ) -> ApplianceData:
-    """Build an ApplianceData snapshot from the three API payloads."""
+    """Build an ApplianceData snapshot.
+
+    ``appliance`` is an item of the appliance list (which in the app backend
+    also carries ``properties.reported`` and ``connectionState``, so it is
+    usually passed as ``state`` too); ``info`` is
+    ``{"applianceInfo": ..., "capabilities": ...}``.
+    """
     appliance_info = info.get("applianceInfo", {})
     model = appliance_info.get("model", "")
     variant = appliance_info.get("variant")
@@ -53,7 +61,11 @@ def parse_appliance(
     sw_version = reported.get("networkInterface", {}).get("swVersion")
     return ApplianceData(
         appliance_id=appliance["applianceId"],
-        name=appliance.get("applianceName", appliance["applianceId"]),
+        name=(
+            appliance.get("applianceName")
+            or (appliance.get("applianceData") or {}).get("applianceName")
+            or appliance["applianceId"]
+        ),
         brand=appliance_info.get("brand", "Electrolux"),
         model=model,
         sw_version=sw_version,
@@ -101,15 +113,31 @@ def apply_sse_event(data: ApplianceData, event: dict[str, Any]) -> ApplianceData
     )
 
 
+
+
+def is_air_conditioner(appliance: dict[str, Any], info: dict[str, Any]) -> bool:
+    """True if a listed appliance is an AC (by info deviceType or list type)."""
+    device_type = str((info.get("applianceInfo") or {}).get("deviceType") or "")
+    if "AIR_CONDITIONER" in device_type:
+        return True
+    types = {
+        appliance.get("applianceType"),
+        (appliance.get("applianceData") or {}).get("modelName"),
+        ((appliance.get("properties") or {}).get("reported") or {})
+        .get("applianceInfo", {})
+        .get("applianceType"),
+    }
+    return bool(types & _AC_TYPES)
+
+
 class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
-    """Coordinates polling + SSE push for Electrolux ACs."""
+    """Polls the app backend and applies its WebSocket pushes."""
 
     def __init__(
         self,
         hass: HomeAssistant,
         entry: ElectroluxConfigEntry,
-        client: ElectroluxApiClient,
-        ocp: ElectroluxOcpClient | None = None,
+        ocp: ElectroluxOcpClient,
     ) -> None:
         super().__init__(
             hass,
@@ -119,132 +147,107 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
             update_interval=timedelta(minutes=POLL_INTERVAL_MINUTES),
             always_update=False,
         )
-        self.client = client
-        # Optional app-backend client (account login), see ocp.py.
         self.ocp = ocp
         self._appliance_ids: list[str] = []
-        self._info: dict[str, dict] = {}
-        self._appliance_by_id: dict[str, dict] = {}
-        self._discovered = False
-        # Diagnostics for the livestream (also logged on state changes).
-        self.sse_connected = False
-        self.sse_last_error: str | None = None
+        # Last-good {"applianceInfo", "capabilities"} per AC: survives a
+        # failed re-discovery so a flaky call never drops an appliance.
+        self._info: dict[str, dict[str, Any]] = {}
+        # Appliances already classified as not-an-AC (not re-fetched).
+        self._ignored: set[str] = set()
+        # Diagnostics for the WebSocket (also logged on state changes).
+        self.stream_connected = False
+        self.stream_last_error: str | None = None
         # Detects appliances whose cloud state froze (see sync.py).
         self.sync = CloudSyncTracker(CLOUD_CONFIRM_SECONDS, CLOUD_NO_UPDATE_SECONDS)
         self._timers: list[Callable[[], None]] = []
 
+    # ----- polling ------------------------------------------------------
+
     async def _async_update_data(self) -> dict[str, ApplianceData]:
         stale_before = set(self.sync.stale)
         try:
-            if not self._discovered:
-                await self._async_discover()
-            result: dict[str, ApplianceData] = {}
-            errors: list[ElectroluxApiError] = []
-            for aid in self._appliance_ids:
-                appliance = self._appliance_by_id[aid]
-                try:
-                    state = await self.client.async_get_state(aid)
-                except ElectroluxAuthError:
-                    raise
-                except ElectroluxApiError as err:
-                    # One flaky /state (the API's sporadic 500/504) must not
-                    # make every appliance unavailable: keep the last-known
-                    # snapshot for this one and try again next poll.
-                    previous = (self.data or {}).get(aid)
-                    if previous is None:
-                        raise
-                    _LOGGER.warning(
-                        "GET /state failed for %s (%s); keeping last-known state",
-                        aid, err,
-                    )
-                    errors.append(err)
-                    result[aid] = previous
-                    continue
-                parsed = parse_appliance(appliance, self._info[aid], state)
-                self.sync.observe(aid, parsed.reported)
-                self.sync.evaluate(
-                    aid, parsed.connection_state == CONNECTION_CONNECTED
-                )
-                result[aid] = dataclasses.replace(
-                    parsed, reported=self.sync.overlay(aid)
-                )
-            if errors and len(errors) == len(self._appliance_ids):
-                raise errors[0]
-            self._sync_transitions(stale_before, result)
-            return result
-        except ElectroluxAuthError as err:
+            listing = await self.ocp.async_get_appliances()
+            by_id = {
+                item["applianceId"]: item
+                for item in listing or []
+                if isinstance(item, dict) and item.get("applianceId")
+            }
+            unknown = [
+                aid for aid in by_id
+                if aid not in self._info and aid not in self._ignored
+            ]
+            if unknown:
+                await self._async_discover(unknown, by_id)
+        except OcpAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
-        except ElectroluxApiError as err:
+        except OcpError as err:
             raise UpdateFailed(str(err)) from err
 
-    async def _async_discover(self) -> None:
-        appliances = await self.client.async_get_appliances()
-        self._appliance_by_id = {}
-        # NOTE: self._info is the last-good cache and MUST survive across
-        # re-discovers — do NOT reset it here. On a transient /info timeout we
-        # fall back to the previously cached capabilities rather than dropping
-        # the appliance or failing setup.
-        for appliance in appliances:
-            aid = appliance["applianceId"]
+        previous = self.data or {}
+        result: dict[str, ApplianceData] = {}
+        for aid in self._appliance_ids:
+            item = by_id.get(aid)
+            if item is None:
+                # Missing from this listing (backend hiccup): keep last-known.
+                if aid in previous:
+                    result[aid] = previous[aid]
+                continue
+            parsed = parse_appliance(item, self._info[aid], item)
+            self.sync.observe(aid, parsed.reported)
+            self.sync.evaluate(aid, parsed.connection_state == CONNECTION_CONNECTED)
+            result[aid] = dataclasses.replace(parsed, reported=self.sync.overlay(aid))
+        self._sync_transitions(stale_before, result)
+        return result
+
+    async def _async_discover(
+        self, appliance_ids: list[str], by_id: dict[str, dict[str, Any]]
+    ) -> None:
+        """Fetch capabilities + model info for appliances not seen yet."""
+        try:
+            infos = await self.ocp.async_get_info(appliance_ids)
+        except OcpAuthError:
+            raise
+        except OcpError as err:
+            _LOGGER.warning("Could not read appliance info (%s); using the list only", err)
+            infos = {}
+        for aid in appliance_ids:
+            appliance_info = infos.get(aid) or {}
+            if not is_air_conditioner(by_id[aid], {"applianceInfo": appliance_info}):
+                self._ignored.add(aid)
+                continue
             try:
-                info = await self.client.async_get_info_with_retry(aid)
-            except ElectroluxAuthError:
-                # A real auth failure is not a per-appliance transient — let it
-                # bubble up to become a reauth flow in _async_update_data.
+                capabilities = await self.ocp.async_get_capabilities(aid)
+            except OcpAuthError:
                 raise
-            except ElectroluxApiError as err:
-                cached = self._info.get(aid)
-                if cached is not None:
-                    _LOGGER.warning(
-                        "GET /info timed out for %s (%s); reusing last-good "
-                        "cached capabilities",
-                        aid,
-                        err,
-                    )
-                    self._appliance_by_id[aid] = appliance
-                    # cached info already in self._info — keep it.
-                    continue
+            except OcpError as err:
                 _LOGGER.warning(
-                    "GET /info unavailable for %s (%s) and no cached "
-                    "capabilities exist; skipping this appliance",
-                    aid,
-                    err,
+                    "Capabilities unavailable for %s (%s); will retry on the next poll",
+                    aid, err,
                 )
                 continue
-
-            device_type = info.get("applianceInfo", {}).get("deviceType") or ""
-            is_ac = (
-                appliance.get("applianceType") == "AC"
-                or "AIR_CONDITIONER" in device_type
-            )
-            if not is_ac:
-                continue
-            self._appliance_by_id[aid] = appliance
-            self._info[aid] = info
-        self._appliance_ids = list(self._appliance_by_id)
-        self._discovered = True
+            self._info[aid] = {
+                "applianceInfo": appliance_info,
+                "capabilities": capabilities or {},
+            }
+            if aid not in self._appliance_ids:
+                self._appliance_ids.append(aid)
         if not self._appliance_ids:
             _LOGGER.warning(
-                "No AC appliances found among %d appliances; types=%s",
-                len(appliances),
-                [a.get("applianceType") for a in appliances],
+                "No air conditioners found among %d appliances", len(by_id)
             )
 
-    async def async_run_sse(self) -> None:
-        """Long-lived SSE listen loop with exponential reconnect backoff.
+    # ----- WebSocket ------------------------------------------------------
 
-        A flapping stream (e.g. the API's 1-concurrent-SSE-channel limit, or a
-        server that accepts the GET then immediately EOFs) must NOT reconnect
-        every ``SSE_RECONNECT_SECONDS`` forever: at 10 s that is ~17k calls/day,
-        over the 5000/day free-tier quota, which would then also 429 the poll.
-        So the backoff doubles each consecutive failure up to
-        ``SSE_RECONNECT_MAX_SECONDS`` and only resets once the stream has
-        delivered data or stayed connected for ``SSE_HEALTHY_SECONDS``.
+    async def async_run_stream(self) -> None:
+        """Long-lived WebSocket loop with exponential reconnect backoff.
 
-        Dead credentials stop the loop for good and open a reauth flow — the
-        entry is reloaded after reauth, which starts a fresh loop.
+        The backoff doubles on each connection that fails or drops right away,
+        up to ``STREAM_RECONNECT_MAX_SECONDS``, and resets once the stream has
+        delivered data or stayed up for ``STREAM_HEALTHY_SECONDS``. A rejected
+        password stops the loop and opens a reauth flow (the entry reloads
+        afterwards, which starts a fresh loop).
         """
-        backoff = SSE_RECONNECT_SECONDS
+        backoff = STREAM_RECONNECT_SECONDS
         loop = asyncio.get_running_loop()
         consecutive_failures = 0
         last_warning = 0.0
@@ -253,68 +256,60 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
             received = False
             error: str
             try:
-                async for event in self.client.async_iter_events():
+                if not self._appliance_ids:
+                    raise OcpError("no appliances to follow yet")
+                async for event in self.ocp.async_iter_events(list(self._appliance_ids)):
                     if not received:
                         received = True
-                        self._set_sse_state(True, None)
-                        # Events only carry deltas: resync the full state once
-                        # per (re)connection so nothing missed while we were
-                        # disconnected lingers until the next 5-min poll.
+                        self._set_stream_state(True, None)
+                        # Pushes only carry deltas: resync the full state once
+                        # per (re)connection so nothing missed lingers.
                         self.hass.async_create_task(self.async_request_refresh())
                     self._handle_event(event)
                 error = "stream ended"
             except asyncio.CancelledError:
                 raise
-            except ElectroluxAuthError as err:
-                self._set_sse_state(False, str(err))
+            except OcpAuthError as err:
+                self._set_stream_state(False, str(err))
                 _LOGGER.error(
-                    "Electrolux livestream stopped: credentials rejected (%s). "
-                    "Re-authenticate the integration to resume.", err,
+                    "Electrolux live updates stopped: the account login was "
+                    "rejected (%s). Re-authenticate the integration to resume.", err,
                 )
                 if self.config_entry is not None:
                     self.config_entry.async_start_reauth(self.hass)
                 return
-            except ElectroluxStreamClosed as err:
+            except OcpStreamClosed as err:
                 error = str(err)
             except Exception as err:  # noqa: BLE001 — reconnect on anything
                 error = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
 
-            healthy = received or loop.time() - started >= SSE_HEALTHY_SECONDS
-            self._set_sse_state(False, error)
+            healthy = received or loop.time() - started >= STREAM_HEALTHY_SECONDS
+            self._set_stream_state(False, error)
             if healthy:
-                backoff = SSE_RECONNECT_SECONDS
+                backoff = STREAM_RECONNECT_SECONDS
                 consecutive_failures = 0
-                _LOGGER.debug("Electrolux livestream closed (%s); reconnecting", error)
+                _LOGGER.debug("Electrolux live updates closed (%s); reconnecting", error)
             else:
                 consecutive_failures += 1
-                # Log the first failure, then at most once per
-                # SSE_WARNING_INTERVAL, with the actual cause — not thousands
-                # of identical lines.
                 now = loop.time()
-                if (
-                    consecutive_failures == 1
-                    or now - last_warning >= SSE_WARNING_INTERVAL
-                ):
+                if consecutive_failures == 1 or now - last_warning >= STREAM_WARNING_INTERVAL:
                     last_warning = now
                     _LOGGER.warning(
-                        "Electrolux livestream dropped right after connecting "
+                        "Electrolux live updates dropped right after connecting "
                         "(%s); attempt %d, retrying in %ds",
                         error, consecutive_failures, backoff,
                     )
 
-            try:
-                await asyncio.sleep(backoff)
-            except asyncio.CancelledError:
-                raise
+            await asyncio.sleep(backoff)
             if not healthy:
-                backoff = min(backoff * 2, SSE_RECONNECT_MAX_SECONDS)
+                backoff = min(backoff * 2, STREAM_RECONNECT_MAX_SECONDS)
 
     @callback
-    def _set_sse_state(self, connected: bool, error: str | None) -> None:
-        if connected and not self.sse_connected:
-            _LOGGER.info("Electrolux livestream connected")
-        self.sse_connected = connected
-        self.sse_last_error = error
+    def _set_stream_state(self, connected: bool, error: str | None) -> None:
+        if connected and not self.stream_connected:
+            _LOGGER.info("Electrolux live updates connected")
+        self.stream_connected = connected
+        self.stream_last_error = error
 
     @callback
     def _handle_event(self, event: dict) -> None:
@@ -333,108 +328,54 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
                 self.data[aid], reported=self.sync.overlay(aid)
             )
             self._sync_transitions(stale_before, new_data)
-        # Update state and notify entities WITHOUT rescheduling the poll —
-        # async_set_updated_data would reset the 5-min timer, and a chatty SSE
-        # stream would then starve the reconciliation poll forever. See the
-        # spec's reconciliation requirement (section 3.2).
+        # Update and notify WITHOUT rescheduling the poll — a chatty stream
+        # would otherwise starve the reconciliation poll forever.
         self.data = new_data
         self.async_update_listeners()
 
-    async def async_send_command(
-        self, appliance_id: str, command: dict
-    ) -> None:
-        try:
-            delivered = await self.client.async_send_command(appliance_id, command)
-        except ElectroluxCommandError as err:
-            raise HomeAssistantError(
-                f"Command rejected: {err.detail or err}"
-            ) from err
-        except ElectroluxApiError as err:
-            # The Developer API gateway fails with 5xx now and then; the app
-            # backend is a separate path to the same appliance, so try it once.
-            if (
-                self.ocp is not None
-                and not isinstance(err, ElectroluxAuthError)
-                and (err.status or 0) >= 500
-            ):
-                _LOGGER.info(
-                    "Developer API failed (%s); sending the command through "
-                    "the Electrolux app API instead", err,
-                )
-                try:
-                    await self._async_ocp_send(appliance_id, [command])
-                except HomeAssistantError:
-                    _LOGGER.debug("App API fallback failed too", exc_info=True)
-                else:
-                    self._apply_optimistic(appliance_id, command)
-                    return
-            # A 5xx on /command can still reach the appliance — resync soon so
-            # the UI shows what the AC actually did, then report the failure.
-            self.hass.async_create_task(self.async_request_refresh())
-            raise HomeAssistantError(str(err)) from err
+    # ----- commands -------------------------------------------------------
 
-        if self.data is None or appliance_id not in self.data:
-            return
-
-        if not delivered:
-            # "Already in desired state": the cloud compared against its cached
-            # state and forwarded nothing. Fine if that cache is right; if it
-            # contradicts what the appliance was last told, the cache is frozen
-            # and the user's command was silently lost — say so.
-            if self.sync.conflicts(appliance_id, command):
-                stale_before = set(self.sync.stale)
-                self.sync.mark_stale(appliance_id, REASON_COMMAND_DROPPED)
-                self._sync_transitions(stale_before, self.data)
-                raise HomeAssistantError(
-                    translation_domain=DOMAIN,
-                    translation_key="cloud_stale_command",
-                    translation_placeholders={"name": self.data[appliance_id].name},
-                )
-            return
-
+    async def async_send_command(self, appliance_id: str, command: dict) -> None:
+        """Send one command and show it optimistically."""
+        await self._async_send(appliance_id, [command])
         self._apply_optimistic(appliance_id, command)
 
     async def async_send_app_commands(
         self, appliance_id: str, commands: list[dict], expected: dict
     ) -> None:
-        """Send commands through the app backend (account login), in order.
+        """Send several commands in order (like the app does for the vane).
 
         ``expected`` is what the appliance should then report (e.g. the int
         ``flapPosition`` for a ``"4"`` sent as text), for the optimistic state.
         """
-        if self.ocp is None:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN, translation_key="ocp_required"
-            )
-        await self._async_ocp_send(appliance_id, commands)
+        await self._async_send(appliance_id, commands)
         self._apply_optimistic(appliance_id, expected)
 
-    async def _async_ocp_send(self, appliance_id: str, commands: list[dict]) -> None:
-        assert self.ocp is not None
-        issue_id = "ocp_auth_failed"
+    async def _async_send(self, appliance_id: str, commands: list[dict]) -> None:
         try:
             for command in commands:
                 await self.ocp.async_send_command(appliance_id, command)
         except OcpAuthError as err:
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                issue_id,
-                is_fixable=False,
-                severity=ir.IssueSeverity.ERROR,
-                translation_key=issue_id,
-            )
+            if self.config_entry is not None:
+                self.config_entry.async_start_reauth(self.hass)
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="ocp_auth_failed"
             ) from err
+        except OcpCommandError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_rejected",
+                translation_placeholders={"error": str(err)},
+            ) from err
         except OcpError as err:
+            # A 5xx on /command can still reach the appliance — resync soon so
+            # the UI shows what the AC actually did, then report the failure.
             self.hass.async_create_task(self.async_request_refresh())
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="ocp_command_failed",
                 translation_placeholders={"error": str(err)},
             ) from err
-        ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     @callback
     def _apply_optimistic(self, appliance_id: str, command: dict) -> None:
@@ -446,7 +387,6 @@ class ElectroluxCoordinator(DataUpdateCoordinator[dict[str, ApplianceData]]):
         new_data[appliance_id] = dataclasses.replace(
             self.data[appliance_id], reported=self.sync.overlay(appliance_id)
         )
-        # Same as _handle_event: push optimistically without resetting the poll.
         self.data = new_data
         self.async_update_listeners()
         # Check shortly after the confirmation window whether the cloud saw it.
