@@ -1,0 +1,51 @@
+[
+ {
+  "applianceId": "910280687_00:34246183-443E07337361",
+  "applianceData": {
+   "applianceName": "Ar Quarto Casal",
+   "created": "2024-04-27T04:41:05.286Z",
+   "modelName": "CA"
+  },
+  "properties": {
+   "reported": {
+    "connectivityState": "connected",
+    "sleepMode": "OFF",
+    "applianceInfo": {
+     "applianceType": "CA",
+     "capabilityHash": "4729d30541a4e67e73014b49e8387a700a985783e9ab87e641ecf9f758578323"
+    },
+    "displayLight": "DISPLAY_LIGHT_0",
+    "temperatureRepresentation": "CELSIUS",
+    "currentEnergyUsePercent": 100,
+    "targetTemperatureF": 71.6,
+    "targetTemperatureC": 22.0,
+    "applianceState": "RUNNING",
+    "applianceMainBoardSwVersion": "007687D34",
+    "soundVolume": 1,
+    "autoSenseMode": "OFF",
+    "networkInterface": {
+     "swVersion": "v3.0.0_argo",
+     "otaState": "IDLE",
+     "linkQualityIndicator": "EXCELLENT",
+     "niuSwUpdateCurrentDescription": "A21023902A-S00007029A",
+     "swAncAndRevision": "S00007029A"
+    },
+    "stopTime": 0,
+    "cleanAirMode": "OFF",
+    "mode": "COOL",
+    "alerts": [],
+    "filterState": "GOOD",
+    "fanSpeedSetting": "MIDDLE",
+    "flapPosition": 1,
+    "comfortAir": "OFF",
+    "evaporatorDefrostState": "NOT_DEFROSTING",
+    "flapOscillate": "ON",
+    "cpv": "00",
+    "ambientTemperatureF": 71.6,
+    "ambientTemperatureC": 22.0
+   }
+  },
+  "status": "enabled",
+  "connectionState": "connected"
+ }
+]

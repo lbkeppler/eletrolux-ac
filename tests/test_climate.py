@@ -333,10 +333,10 @@ def test_translation_key_keeps_device_name():
 def _command_rejected():
     from homeassistant.exceptions import HomeAssistantError
 
-    from custom_components.electrolux_ac.api import ElectroluxCommandError
+    from custom_components.electrolux_ac.ocp import OcpCommandError
 
-    err = HomeAssistantError("Command rejected: Command validation failed")
-    err.__cause__ = ElectroluxCommandError("Command validation failed")
+    err = HomeAssistantError("The appliance rejected the command")
+    err.__cause__ = OcpCommandError("Error while encoding command", 400)
     return err
 
 

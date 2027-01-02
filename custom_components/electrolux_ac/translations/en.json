@@ -3,31 +3,37 @@
     "step": {
       "user": {
         "title": "Electrolux AC",
-        "description": "Enter the API key and JWT tokens from the Electrolux developer portal (developer.electrolux.one).",
+        "description": "Sign in with the e-mail and password of your Electrolux app account. The integration uses the same API as the app.",
         "data": {
-          "api_key": "API key",
-          "access_token": "Access token (JWT)",
-          "refresh_token": "Refresh token"
+          "username": "Electrolux account e-mail",
+          "password": "Password",
+          "country": "Country (2-letter code)"
+        },
+        "data_description": {
+          "country": "E.g. BR. Selects the account's regional server."
         }
       },
       "reauth_confirm": {
         "title": "Re-authenticate Electrolux AC",
-        "description": "Your tokens expired. Paste fresh tokens from the developer portal.",
+        "description": "Electrolux rejected the saved login (or the integration was updated and needs the app login). Enter the e-mail and password of your Electrolux app account.",
         "data": {
-          "api_key": "API key",
-          "access_token": "Access token (JWT)",
-          "refresh_token": "Refresh token"
+          "username": "Electrolux account e-mail",
+          "password": "Password",
+          "country": "Country (2-letter code)"
+        },
+        "data_description": {
+          "password": "Leave empty to keep the saved password.",
+          "country": "E.g. BR. Selects the account's regional server."
         }
       }
     },
     "error": {
-      "invalid_auth": "Invalid credentials. Check your API key and tokens.",
-      "cannot_connect": "Failed to connect to the Electrolux API."
+      "invalid_auth": "Wrong e-mail or password.",
+      "cannot_connect": "Could not connect to the Electrolux app API."
     },
     "abort": {
       "already_configured": "This Electrolux account is already configured.",
-      "reauth_successful": "Re-authentication was successful.",
-      "wrong_account": "The tokens belong to a different Electrolux account."
+      "reauth_successful": "Re-authentication was successful."
     }
   },
   "entity": {
@@ -102,6 +108,21 @@
           "position_5": "Position 5",
           "position_6": "Position 6"
         }
+      },
+      "air_direction": {
+        "name": "Air direction",
+        "state": {
+          "fixed_1": "Fixed · position 1",
+          "fixed_2": "Fixed · position 2",
+          "fixed_3": "Fixed · position 3",
+          "fixed_4": "Fixed · position 4",
+          "fixed_5": "Fixed · position 5",
+          "fixed_6": "Fixed · position 6",
+          "swing_wide": "Swing · wide",
+          "swing_up": "Swing · up",
+          "swing_middle": "Swing · middle",
+          "swing_down": "Swing · down"
+        }
       }
     },
     "number": {
@@ -154,6 +175,15 @@
   "exceptions": {
     "cloud_stale_command": {
       "message": "The Electrolux cloud has a frozen state for {name} and did not forward this command. Power-cycle the air conditioner (breaker or plug, ~1 minute) to restore it."
+    },
+    "ocp_auth_failed": {
+      "message": "Electrolux rejected the saved login. Re-authenticate the integration with the app e-mail and password."
+    },
+    "ocp_command_failed": {
+      "message": "The Electrolux app API failed to send the command: {error}"
+    },
+    "command_rejected": {
+      "message": "The appliance rejected the command: {error}"
     }
   }
 }
